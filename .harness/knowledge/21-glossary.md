@@ -1,4 +1,4 @@
-<!-- SUMMARY: 术语表：35个核心术语定义(AppState/SessionRecord/Coordinator/PlayView/BackgroundMakeManager/OCRGlobalSerialGate等) -->
+<!-- SUMMARY: 术语表：40个核心术语定义(AppState/SessionRecord/Coordinator/PlayView/BackgroundMakeManager/OCRGlobalSerialGate/播放计划快照等) -->
 # 术语表
 
 - AppState：根级 ObservableObject，管理 fullScreenKind、selectedTab、全屏大图/相机数据、tabXResetId（tab0/2/3）、tab0ReselectTrigger/tab2ReselectTrigger、跨 Tab 协调标志（openCameraOnNextRecordAppear/openPhotoPickerOnNextRecordAppear/sessionIdToLoadIntoMake）、isPlayViewActive（播放互斥）、makeTaskIdToReconnect、recordIdToEditInManageTab、homePageStartupPreloadSnapshot、loadingProgress/loadingMessage 等
@@ -35,3 +35,9 @@
 - BackgroundMakeManager：后台制作管理器（单例），以 `tasks: [String: MakeTask]` 字典管理并发任务，按 sessionId 索引；上限 `Constants.BackgroundMake.maxConcurrentTasks`（默认 10）；暴露 `hasCapacity/activeTaskCount/hasAnyActiveTask` 供 UI/调度判断；`task(for:)`/`activeTask(for:)` 按 id 精准定位；`startMaking` 超限或 reuseSessionId 指向活跃任务时返回 nil
 - MakeTask：单个后台制作任务，ObservableObject + Identifiable，持有独立 ImageToSpeechCoordinator（构造时传入 ownerTaskId=sessionId 供 OCR 闸门识别归属）；发布 progress/operationMessage/isCompleted/isSuccess/error/audioResponse/ocrText/audioData/intermediateResults 等
 - OCRGlobalSerialGate：OCR 跨任务串行闸门（actor 单例，位于 Core/Handlers/Image/OCRGlobalSerialGate.swift）。提供 FIFO 队列：`acquire(taskId:)` 若无持有者立即返回，否则经 CheckedContinuation 挂起；`release(taskId:)` 仅持有者能释放，非持有者调用被忽略；`currentHolder`/`waitingCount` 供诊断。ImageToSpeechCoordinator.performConcurrentOCR 首行 acquire、defer 中 Task async release，确保抛错/取消路径闸门释放，让下一个任务的 OCR 批次可进入
+- 播放计划快照（PlayPlanSnapshot）：播放计划的持久化分组快照，UserDefaults 单键 play_plan_snapshot（JSON Data）；字段 formatVersion/revision/generatedAt/completedDay/groups[{dayStart, members[{id, kind: unplayed|played}]}]；驱动首页排序/隐藏与计划页展示，仅"生成计划"按钮可重建
+- revision：快照修订标识（UUID），每次成功提交重新生成；用于过期写入与并发覆盖防护（重选等动作前校验）
+- completedDay：当日完成标记（本地 yyyy-MM-dd 字符串）；第1组未播成员全部变已播时写入，当日完成后各组未播 ID 保持隐藏、允许单播
+- 纯已播组：成员全部为 played 的分组；填充组总数凑足 max(7, 未播日期数) 产生，永不自动完成
+- 重选：计划页对已播位换一个候选的操作，是唯一的位置级变更；排除原 ID 与全部未播位、优先排除其他已播位，revision 校验
+- 每日配额：每日仅快照第1组可播/可展示的规则；完成升序删除第1组后其余组前移，不重采样、不补流

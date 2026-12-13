@@ -12,11 +12,11 @@
 - 首页：HomePageView（PhotoTTS/Sources/UI/HomePageView.swift，双列卡片网格，含 SessionRecordCard）
 - 制作：MakeView（PhotoTTS/Sources/UI/MakeView.swift）
 - 管理：SessionRecordListView（PhotoTTS/Sources/UI/SessionRecordListView.swift，isRootTab=true，mode=.manage）
-- 我的：MeTabView（PhotoTTS/Sources/UI/MeTabView.swift），自上而下分为播放功能区（阅读报告/播放历史/播放设置）、制作功能区（记录分析/要点图片/制作设置/制作历史）、其它功能区（调试日志/实时监控/更新记录/关于）
+- 我的：MeTabView（PhotoTTS/Sources/UI/MeTabView.swift），自上而下分为播放功能区（阅读报告/播放历史/播放计划）、制作功能区（记录分析/要点图片/制作设置/制作历史）、其它功能区（调试日志/实时监控/更新记录/关于）
 - 记录分析：RecordAnalysisView（PhotoTTS/Sources/UI/RecordAnalysisView.swift），从我的 Tab 进入，展示记录总数、已读未读、系列分布、制作状态、存储空间
 - 消息（预留）：MessageTabView（PhotoTTS/Sources/UI/MessageTabView.swift），未集成到 MainTabView
 - 要点图片管理：EndPictManagementView（PhotoTTS/Sources/UI/EndPictManagementView.swift），从我的 Tab 进入
-- 播放设置：PlaybackSettingsView（PhotoTTS/Sources/UI/PlaybackSettingsView.swift），从我的 Tab 进入
+- 播放计划：PlayPlanView（PhotoTTS/Sources/UI/PlayPlanView.swift），从我的 Tab 进入；页头区（播放计划总开关/今日状态/播完后自动退出/补入目标本数）+ 生成计划按钮（按钮下脚注展示计划状态与生成时间：无效快照提示重新生成、无快照显示默认分组文案(默认计划)、有效快照显示"当前计划生成于yyMMdd HH:mm"）+ 按位置排列的分组盒子（成员标记 未播/已播·N次/已删除/失效，已播位可重选，无勾选式补入 UI）；快照提交经通知驱动重载
 - 分页控件：PaginationControl（PhotoTTS/Sources/UI/PaginationControl.swift），供 HomePageView/SessionRecordListView 复用
 - 搜索栏组件：SessionSearchBar（PhotoTTS/Sources/UI/SessionSearchBar.swift），可复用搜索栏，含系列筛选、状态筛选（已读/未读/最近制作，SessionReadStatusFilter）和关键词搜索
 
@@ -32,6 +32,8 @@
 - SessionRecordListView：PhotoTTS/Sources/UI/SessionRecordListView.swift
 - SessionRecordUnifiedView（保存/编辑/查看）：PhotoTTS/Sources/UI/SessionRecordDetailView.swift
 - SessionRecordManager：PhotoTTS/Sources/Core/Managers/Session/SessionRecordManager.swift
+- AutoExitCountdownController（计划播完自动退出倒计时控制器，可注入时钟/调度，PlayView 持有）：PhotoTTS/Sources/Core/AutoExitCountdownController.swift
+- PlayPlanAutoRegenerateCoordinator（播放计划自动重生成协调器，main actor 单例，防抖+单飞尾随+未播投影比对，performLaunchCheck 开机一致性检查走同一管线，applyScannedLibraryState 收口比对提交决策，测试可注入资格与生成体）：PhotoTTS/Sources/Core/PlayPlanAutoRegenerateCoordinator.swift
 
 ## 后台制作
 
@@ -61,7 +63,7 @@
 ## 设置与历史
 
 - SettingsView/SettingsManager：PhotoTTS/Sources/UI/SettingsView.swift / PhotoTTS/Sources/Core/Managers/Settings/SettingsManager.swift
-- PlayHistoryManager+View：PhotoTTS/Sources/Core/Managers/PlayHistory/PlayHistoryManager.swift / PhotoTTS/Sources/UI/PlayHistoryView.swift（PlayHistoryView + PlayHistoryViewWithBar）
+- PlayHistoryManager+View：PhotoTTS/Sources/Core/Managers/PlayHistory/PlayHistoryManager.swift / PhotoTTS/Sources/UI/PlayHistoryView.swift（PlayHistoryView + PlayHistoryViewWithBar；recordPlay 在追加历史后触发播放计划完成判定，主开关门控）
 - MakeHistoryManager+View：PhotoTTS/Sources/Core/Managers/MakeHistory/MakeHistoryManager.swift / PhotoTTS/Sources/UI/MakeHistoryView.swift（MakeHistoryView + MakeHistoryViewWithBar）
 - DebugLogManager+View：PhotoTTS/Sources/Core/Managers/Debug/DebugLogManager.swift / PhotoTTS/Sources/UI/DebugLogView.swift
 - PerformanceMonitorManager+View（实时监控）：PhotoTTS/Sources/Core/Managers/Monitor/PerformanceMonitorManager.swift / PhotoTTS/Sources/UI/RealTimeMonitorView.swift / PhotoTTS/Sources/UI/RealTimeMonitorChartView.swift（时序图表组件）
@@ -86,6 +88,6 @@
 
 ## 测试
 
-- 单元测试（PhotoTTSTests/）：PhotoTTSAppTests/SettingsManagerTests/ImageToSpeechCoordinatorTests/DebugLogManagerTests/ContinuousPlaybackTests/PeerTransferManagerTests/ReadingReportManagerTests/OCRGlobalSerialGateTests/BackgroundMakeManagerTests/OCRTextProcessorTests
+- 单元测试（PhotoTTSTests/）：PhotoTTSAppTests/SettingsManagerTests/ImageToSpeechCoordinatorTests/DebugLogManagerTests/ContinuousPlaybackTests/PeerTransferManagerTests/ReadingReportManagerTests/OCRGlobalSerialGateTests/BackgroundMakeManagerTests/OCRTextProcessorTests/AutoExitCountdownTests/PlanSupplementTests/PlanSnapshotTests
 - 功能测试（PhotoTTSTests/FunctionalTests/）：TestPhotoTTSIntegration（真实 API，默认 XCTSkip）、TestAliqwenTTS（阿里千问 TTS 真实 API 测试）
 - UI 测试（PhotoTTSUITests/）：启动验证/性能/截图

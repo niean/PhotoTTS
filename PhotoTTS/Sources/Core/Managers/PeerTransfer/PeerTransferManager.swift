@@ -1091,6 +1091,19 @@ class PeerTransferManager: NSObject, ObservableObject {
             return (0, 0, nil)
         }
     }
+    // MARK: - 播放历史应用通知
+
+    /// playOnly 模式播放历史应用成功后的统一收尾：发布历史变更通知、库变更通知并调度计划完成检查
+    /// 覆盖 history.json 使部分记录从未播变为已播，计划页/首页/我的页刷新、计划自动重生成与完成升序判定
+    /// 分别依赖 playHistoryDidUpdate、sessionsDidImport 与完成检查触发，口径对齐正常播放 recordPlay
+    func notifyPlayHistoryApplied(importedCount: Int) {
+        guard importedCount > 0 else { return }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Constants.NotificationNames.playHistoryDidUpdate, object: nil)
+            NotificationCenter.default.post(name: Constants.NotificationNames.sessionsDidImport, object: nil)
+            PlayHistoryManager.shared.schedulePlayPlanCompletionCheck()
+        }
+    }
 }
 
 // MARK: - MCSessionDelegate
@@ -1255,7 +1268,12 @@ extension PeerTransferManager: MCSessionDelegate {
                         if let message = recovered.message {
                             os.Logger.peerTransfer.error("接收中断，但已恢复部分数据: imported=\(recovered.imported), skipped=\(recovered.skipped), error=\(error.localizedDescription)")
                             self.transferState = .failed(message)
-                            NotificationCenter.default.post(name: Constants.NotificationNames.sessionsDidImport, object: nil)
+                            if transferMode == .playOnly {
+                                // playOnly 模式：历史覆盖后的统一通知收口（含 sessionsDidImport）
+                                self.notifyPlayHistoryApplied(importedCount: recovered.imported)
+                            } else {
+                                NotificationCenter.default.post(name: Constants.NotificationNames.sessionsDidImport, object: nil)
+                            }
                         } else {
                             os.Logger.peerTransfer.error("接收失败: \(error.localizedDescription)")
                             self.transferState = .failed("接收失败，请重试")
@@ -1282,6 +1300,8 @@ extension PeerTransferManager: MCSessionDelegate {
                         self.cancelBackgroundTask()
                         os.Logger.peerTransfer.info("播放记录导入完成: \(applyResult.received) 条, 跳过 \(applyResult.skipped) 条")
                         self.transferState = .completed(imported: applyResult.received, skipped: applyResult.skipped)
+                        // 通知计划/历史订阅方刷新（历史覆盖后计划需及时更新）
+                        self.notifyPlayHistoryApplied(importedCount: applyResult.received)
                     }
                 } else {
                     // 全量模式：走现有 importSessions 流程

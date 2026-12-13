@@ -90,3 +90,36 @@ AI 自主维护，人工可通过提示或建议触发新增/修正。
 - 根因：HomePageView 收到 playHistoryDidUpdate 后仅合并 playStatsMap；todoRecordIds 只在全量刷新（applySort）或整日播完（checkAndMarkTodoDateIfNeeded）时才重算；且卡片 playStatsText 中 isTodo 分支优先于 playStats 分支，待办样式遮蔽了已播状态
 - 教训：派生状态（todoRecordIds）与源数据（playStatsMap）分离存放时，任何源数据实时更新路径都必须同步重算派生状态；展示层多状态分支要明确优先级（实际状态 > 计划样式）
 - 来源：2026-10-24 prd/03-prd-specs.md 播放 Issue（2个计划只听第1个状态未更新）
+
+### P007: 并行运行两个 xcodebuild test 会产生假失败
+
+现象：全量单元测试运行中出现 1 例与变更无关的失败（PhotoTTSAppTests.testPreloadHomeCardCoverCachesFallbackImage），同期另一 subagent 正在并发运行仅含单测试类的 xcodebuild 并移动源文件。
+
+根因：两个 xcodebuild test 进程同时构建/占用同一模拟器克隆池，且其中一个在构建窗口内移动了源文件，导致被并发运行的测试拿到中间状态的构建产物或资源竞争，出现与代码无关的偶发失败。
+
+教训：
+- 不要并行运行两个 xcodebuild（build 或 test）；需要并行扫描/审查时，构建与测试串行安排
+- 出现与变更模块无交集的测试失败时，先在无并发构建的条件下重跑全量验证，再判定是否真实回归
+
+来源：2026-12-12 播放计划自动退出迭代 Phase 5 验收
+
+### P008: 跨记录去重不能用对象地址（ObjectIdentifier）做长期键
+
+现象：连播队列切换到下一条记录后，新记录的 AVAudioPlayer 播完回调可能被去重逻辑静默拒绝，播放挂起（不自动连播、不退出）。
+
+根因：旧记录的 AVAudioPlayer 释放后，内存分配器可能把同一地址分配给新记录的播放器；按 ObjectIdentifier 维护的"已消费"集合跨记录不清空时，新播放器的合法回调被误判为重复回调。要点媒体等待分支（先释放旧播放器、异步后创建新播放器）同样触发地址复用。
+
+教训：
+- 以对象地址做去重键时，去重集合的生命周期必须短于地址可被复用的间隔（新对象赋值处重置），或改用弱引用/每记录作用域
+- 同类陷阱同样适用于以指针/句柄为键的字典与集合
+
+来源：2026-12-12 PlayView 完成去重代码审查
+
+### P009: 数据旁路写入必须补发变更通知（播放记录传输覆盖 history 后计划不更新）
+
+- 现象：playOnly 传输播放记录、部分记录从未播变为已播后，播放计划页、首页派生、我的页今日状态均不更新，计划自动重生成与完成升序判定也不触发
+- 根因：playOnly 接收路径经 applyHistoryPackage 直接覆盖 history.json 后只更新传输状态，不发布 playHistoryDidUpdate/sessionsDidImport，也不触发 PlayHistoryManager 完成升序检查；而计划页/首页/我的页刷新、PlayPlanAutoRegenerateCoordinator 自动重生成、完成升序判定全部依赖这些通知感知
+- 教训：
+- 不经正常业务入口（recordPlay/importSessions）的旁路数据写入，必须在写盘成功后补齐该入口对应的全部变更通知与下游判定触发，口径对齐正常路径
+- 新增数据写入路径时，逐个排查通知订阅方（ NotificationCenter 监听处）确认感知链路完整，而不是只验证落盘正确
+- 来源：2026-12-14 播放记录传输后计划未及时更新修复

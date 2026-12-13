@@ -79,6 +79,75 @@ struct PlaybackSessionTracker {
     }
 }
 
+/// 播放计划自动退出门控：持有单次呈现内的完成去重、队列资格与末段成功标记。
+/// 队列资格单向失效，本呈现内不会恢复；退出判定为纯函数，环境条件由调用方传入，便于单元测试。
+struct PlanAutoExitGate {
+    /// 已消费完成回调的播放器集合（按对象身份去重）
+    private(set) var consumedFinishPlayerIds: Set<ObjectIdentifier> = []
+    /// 队列资格：单向失效，本呈现内不会恢复
+    private(set) var planQueueEligible: Bool
+    /// 当前末段音频是否成功完成
+    private(set) var lastAudioSegmentSucceeded = false
+
+    init(isPlanQueue: Bool) {
+        planQueueEligible = isPlanQueue
+    }
+
+    /// 单向撤销队列资格；后续播放继续或成功均不恢复
+    mutating func revokeQueueEligibility() {
+        planQueueEligible = false
+    }
+
+    /// 记录末段完成结果，不改变队列资格
+    mutating func recordLastSegmentResult(success: Bool) {
+        lastAudioSegmentSucceeded = success
+    }
+
+    /// 校验播放器身份与会话后标记该完成已消费；身份或会话不匹配、重复回调返回 false
+    mutating func consumeFinish(player: ObjectIdentifier, isCurrentPlayer: Bool, isCurrentSession: Bool) -> Bool {
+        guard isCurrentPlayer, isCurrentSession else { return false }
+        guard !consumedFinishPlayerIds.contains(player) else { return false }
+        consumedFinishPlayerIds.insert(player)
+        return true
+    }
+
+    /// 清空已完成播放器的去重集合，切记录时调用。
+    /// 旧播放器实例释放后内存地址可能被新记录的新播放器复用（同一 ObjectIdentifier 值），
+    /// 跨记录不清空会导致新记录的合法完成回调被误判为重复而拒绝。
+    mutating func resetConsumedPlayers() {
+        consumedFinishPlayerIds = []
+    }
+
+    /// 自动退出判定：以下全部条件满足才允许进入倒计时
+    static func shouldAutoExit(
+        isPlanQueue: Bool,
+        continuousPlayEnabled: Bool,
+        planQueueEligible: Bool,
+        lastAudioSegmentSucceeded: Bool,
+        finishConsumed: Bool,
+        isLastQueueIndex: Bool,
+        currentRecordIsLast: Bool,
+        settingEnabled: Bool,
+        isClosing: Bool,
+        isSceneActive: Bool,
+        hasActiveMakeTask: Bool,
+        isTransferActive: Bool
+    ) -> Bool {
+        isPlanQueue
+            && continuousPlayEnabled
+            && planQueueEligible
+            && lastAudioSegmentSucceeded
+            && finishConsumed
+            && isLastQueueIndex
+            && currentRecordIsLast
+            && settingEnabled
+            && !isClosing
+            && isSceneActive
+            && !hasActiveMakeTask
+            && !isTransferActive
+    }
+}
+
 private struct PendingHighlightsAudioStart {
     let recordId: String
     let sessionToken: UUID
@@ -97,6 +166,10 @@ struct PlayView: View {
     var preloadedRecord: SessionRecord? = nil
     var queueRecordIds: [String] = []  // 连播队列（含自身）
     let onDismiss: () -> Void
+    /// 本次呈现是否来自播放计划队列（每次呈现固定来源与队列快照；默认 false 保持既有行为）
+    var isPlanQueue: Bool = false
+    /// 计划播完自动退出的退出动作（生产默认退出进程，测试可注入替身）
+    var exitAction: () -> Void = { exit(0) }
 
     @State private var record: SessionRecord?
     // 连播状态
@@ -163,6 +236,18 @@ struct PlayView: View {
     @State private var isWaitingForHighlightsVideo = false
     @State private var isHighlightsMediaPreloading = false
     @State private var didFinishHighlightsMediaPreload = false
+    /// 计划自动退出门控：完成去重、队列资格（单向失效）与末段成功标记
+    @State private var planGate = PlanAutoExitGate(isPlanQueue: false)
+    /// 播放器关闭中：所有关闭入口先置位，保证 onDismiss 回调只触发一次
+    @State private var isClosing = false
+    /// 计划播完倒计时是否进行中（倒计时遮罩 UI 由后续任务接入）
+    @State private var showAutoExitCountdown = false
+    /// 倒计时剩余秒数
+    @State private var countdownRemaining = 0
+    /// 倒计时控制器，首次使用时创建，使用生产时钟与调度
+    @State private var autoExitController: AutoExitCountdownController?
+    /// 场景活跃状态，用于进入倒计时与到期校验
+    @Environment(\.scenePhase) private var scenePhase
 
     private func scaled(_ value: CGFloat) -> CGFloat {
         Constants.DeviceScale.adaptiveSize(iPhone: value)
@@ -197,31 +282,43 @@ struct PlayView: View {
     }
 
     var body: some View {
-        Group {
-            if isLoading {
-                CustomZStack {
-                    Color(UIColor.systemBackground).ignoresSafeArea()
-                    ProgressView("加载中...")
-                }
-            } else if let record = record, record.totalImageCount > 0 {
-                playerView(record: record)
-            } else if loadError != nil {
-                CustomZStack {
-                    Color(UIColor.systemBackground).ignoresSafeArea()
-                    VStack(spacing: 16) {
-                        Text(loadError ?? "加载失败")
-                            .foregroundColor(.secondary)
+        ZStack {
+            Group {
+                if isLoading {
+                    CustomZStack {
+                        Color(UIColor.systemBackground).ignoresSafeArea()
+                        ProgressView("加载中...")
+                    }
+                } else if let record = record, record.totalImageCount > 0 {
+                    playerView(record: record)
+                } else if loadError != nil {
+                    CustomZStack {
+                        Color(UIColor.systemBackground).ignoresSafeArea()
+                        VStack(spacing: 16) {
+                            Text(loadError ?? "加载失败")
+                                .foregroundColor(.secondary)
+                            Button("关闭", action: { stopAndDismiss() })
+                        }
+                    }
+                } else {
+                    CustomZStack {
+                        Color(UIColor.systemBackground).ignoresSafeArea()
                         Button("关闭", action: { stopAndDismiss() })
                     }
                 }
-            } else {
-                CustomZStack {
-                    Color(UIColor.systemBackground).ignoresSafeArea()
-                    Button("关闭", action: { stopAndDismiss() })
-                }
+            }
+            // 倒计时遮罩显示期间：底层内容禁用命中并整体隐藏辅助功能元素（触摸与 VoiceOver 均被遮罩阻断）；隐藏时不改变原有表现
+            .allowsHitTesting(!showAutoExitCountdown)
+            .accessibilityHidden(showAutoExitCountdown)
+            // 计划播完倒计时遮罩：旋转布局的同级视图，正常方向呈现
+            if showAutoExitCountdown {
+                autoExitCountdownOverlay
             }
         }
         .onAppear {
+            // 每次呈现固定门控初始状态（来源快照），并复位关闭标志
+            planGate = PlanAutoExitGate(isPlanQueue: isPlanQueue)
+            isClosing = false
             loadPlaybackSpeed()  // 加载持久化的倍速设置
             if let pre = preloadedRecord {
                 record = pre
@@ -241,17 +338,50 @@ struct PlayView: View {
             }
         }
         .onDisappear {
+            // 撤销倒计时并走原清理；已发起关闭时不递归重复发起关闭
+            autoExitController?.cancel()
+            showAutoExitCountdown = false
             stopAudio()
             clearHighlightsMediaPreload()
             overlayAutoHideTimer?.invalidate()
             overlayAutoHideTimer = nil
             controlBarAutoHideTimer?.invalidate()
             controlBarAutoHideTimer = nil
-            onDismiss()
+            if !isClosing {
+                isClosing = true
+                onDismiss()
+            }
         }
         // 禁用后台播放：锁屏/切APP时主动暂停
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             pauseIfPlaying()
+            // 计划播完倒计时：失活立即取消并正常关闭；重新活跃不重建倒计时
+            if showAutoExitCountdown {
+                cancelAutoExitCountdown(reason: "应用失活")
+            }
+        }
+        // 计划播完倒计时：场景失活时取消并正常关闭（与 willResignActive 互补）；重新活跃不重建倒计时
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active && showAutoExitCountdown {
+                cancelAutoExitCountdown(reason: "应用失活")
+            }
+        }
+        // 计划播完倒计时：传输邀请 alert 接管时取消（呈现条件与 TransferReceiverModifier 一致：pendingInvitation != nil 且 isActive）
+        .onReceive(PeerTransferManager.shared.$pendingInvitation) { invitation in
+            guard showAutoExitCountdown, invitation != nil else { return }
+            cancelAutoExitCountdown(reason: "传输邀请接管")
+        }
+        // 计划播完倒计时：接收方完成/失败 alert 接管时取消（呈现条件与 TransferReceiverModifier 一致：completed/failed 且 !isSender）
+        .onReceive(PeerTransferManager.shared.$transferState) { state in
+            guard showAutoExitCountdown, !PeerTransferManager.shared.isSender else { return }
+            switch state {
+            case .completed:
+                cancelAutoExitCountdown(reason: "接收完成提示接管")
+            case .failed:
+                cancelAutoExitCountdown(reason: "接收失败提示接管")
+            default:
+                break
+            }
         }
         // E2E传输：接收方公共 UI + 暂停播放回调
         .transferReceiver(isActive: true, onInvitationReceived: { pauseIfPlaying() })
@@ -457,6 +587,8 @@ struct PlayView: View {
                             isPlaying = false
                             // [Diag] 播放完成诊断：手动下一条路径
                             DebugLogManager.shared.directLog("手动下一条: recordId=\(record.id), 队列位置=\(currentQueueIndex + 1)/\(queueRecordIds.count)")
+                            // 手动下一条：单向撤销本次呈现的队列资格
+                            planGate.revokeQueueEligibility()
                             PlayHistoryManager.shared.recordPlay(sessionId: record.id, name: record.name, playedAt: Date())
                             advanceToNextRecord()
                         }
@@ -846,9 +978,18 @@ struct PlayView: View {
         do {
             let player = try AVAudioPlayer(data: audioData)
             let sessionToken = existingSessionToken ?? playbackSessionTracker.beginNewSession()
-            let delegate = AudioPlayerDelegate {
-                DispatchQueue.main.async { handleSegmentPlaybackFinished(for: sessionToken) }
-            }
+            let delegate = AudioPlayerDelegate(
+                onPlaybackFinishedWithResult: { player, success in
+                    DispatchQueue.main.async {
+                        handleSegmentPlaybackFinished(for: sessionToken, from: player, successfully: success)
+                    }
+                },
+                onDecodeError: { player in
+                    DispatchQueue.main.async {
+                        handleSegmentDecodeError(from: player, for: sessionToken)
+                    }
+                }
+            )
             player.delegate = delegate
             player.enableRate = true
             guard player.prepareToPlay() else { return }
@@ -856,6 +997,10 @@ struct PlayView: View {
             player.currentTime = min(max(0, localTime), player.duration)
             stopCurrentAudioPlayer()
             audioPlayer = player
+            // 新播放器实例上任时清空完成去重集合（按播放器生命周期去重）：
+            // 旧播放器释放后地址可能被复用（要点媒体等待续播等场景不换记录），
+            // 真正的重复回调只会来自同一存活播放器，陈旧回调已由会话令牌校验拦截
+            planGate.resetConsumedPlayers()
             audioPlayerDelegate = delegate
             currentAudioSegmentIndex = index
             syncHighlightsVideo(to: player.currentTime, shouldPlay: autoPlay && isHighlightsAudioSegment(index: index))
@@ -882,8 +1027,18 @@ struct PlayView: View {
         }
     }
 
-    private func handleSegmentPlaybackFinished(for sessionToken: UUID) {
-        guard playbackSessionTracker.isCurrent(sessionToken) else { return }
+    private func handleSegmentPlaybackFinished(for sessionToken: UUID, from player: AVAudioPlayer, successfully success: Bool) {
+        // 双重校验（播放器对象身份 + 会话令牌）后同步标记完成已消费；
+        // 身份或会话不匹配、重复或陈旧回调（含停止/切换过程已派发的回调）直接拒绝
+        guard planGate.consumeFinish(
+            player: ObjectIdentifier(player),
+            isCurrentPlayer: player === audioPlayer,
+            isCurrentSession: playbackSessionTracker.isCurrent(sessionToken)
+        ) else { return }
+        // 音频失败后继续播放：单向撤销队列资格，后续成功不恢复
+        if !success {
+            planGate.revokeQueueEligibility()
+        }
         if currentAudioSegmentIndex + 1 < playbackAudioSegments.count {
             switchToAudioSegment(index: currentAudioSegmentIndex + 1, localTime: 0, autoPlay: true)
             if let timeline = playbackTimeline, timeline.totalDuration > 0 {
@@ -893,7 +1048,16 @@ struct PlayView: View {
             }
             return
         }
-        onPlaybackFinished()
+        // 末段：以本次回调的成功值作为完成判定依据
+        planGate.recordLastSegmentResult(success: success)
+        // finishConsumed 恒为 true：消费已由上方 consumeFinish 守卫保证（调用方契约）
+        onPlaybackFinished(finishConsumed: true)
+    }
+
+    /// 解码失败通知：仅撤销队列资格；不消费后续真实结束事件，不新增历史
+    private func handleSegmentDecodeError(from player: AVAudioPlayer, for sessionToken: UUID) {
+        guard player === audioPlayer, playbackSessionTracker.isCurrent(sessionToken) else { return }
+        planGate.revokeQueueEligibility()
     }
 
     private func updateCurrentImageIndex(_ progress: Double) {
@@ -957,7 +1121,7 @@ struct PlayView: View {
         UIApplication.shared.isIdleTimerDisabled = true
     }
 
-    private func onPlaybackFinished() {
+    private func onPlaybackFinished(finishConsumed: Bool) {
         isPlaying = false
         playbackProgress = 1.0
         playbackTimer?.invalidate()
@@ -973,10 +1137,172 @@ struct PlayView: View {
         } else if currentQueueIndex + 1 < queueRecordIds.count {
             // 开启"同日连播"且队列有下一条：自动连播
             advanceToNextRecord()
+        } else if shouldStartAutoExitCountdown(finishConsumed: finishConsumed) {
+            // 开启"同日连播"且计划队列已播完：进入自动退出倒计时
+            startAutoExitCountdown()
         } else {
-            // 开启"同日连播"但队列已播完：自动退出播放器
+            // 开启"同日连播"但队列已播完（非计划来源或退出条件不满足）：自动退出播放器
             stopAndDismiss()
         }
+    }
+
+    // MARK: - 计划播完自动退出
+
+    /// 是否允许进入自动退出倒计时（仅开启同日连播且计划队列队尾自然结束时评估）
+    private func shouldStartAutoExitCountdown(finishConsumed: Bool) -> Bool {
+        guard PlanAutoExitGate.shouldAutoExit(
+            isPlanQueue: isPlanQueue,
+            continuousPlayEnabled: continuousPlayEnabled,
+            planQueueEligible: planGate.planQueueEligible,
+            lastAudioSegmentSucceeded: planGate.lastAudioSegmentSucceeded,
+            finishConsumed: finishConsumed,
+            isLastQueueIndex: currentQueueIndex + 1 == queueRecordIds.count,
+            currentRecordIsLast: record?.id == queueRecordIds.last,
+            settingEnabled: SettingsManager.playPlanAutoExitEnabled(),
+            isClosing: isClosing,
+            isSceneActive: scenePhase == .active,
+            hasActiveMakeTask: BackgroundMakeManager.shared.hasAnyActiveTask,
+            isTransferActive: hasActiveTransfer()
+        ) else { return false }
+        // 已有传输模态接管（邀请确认或接收方提示正在呈现）时不进入倒计时
+        return !hasTransferAlertTakeover()
+    }
+
+    /// 传输状态是否处于活跃接发过程
+    private func hasActiveTransfer() -> Bool {
+        switch PeerTransferManager.shared.transferState {
+        case .connecting, .preparing, .transferring, .importing:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 是否已有传输模态接管（邀请确认或接收方完成/失败提示正在呈现）
+    /// 呈现条件与 TransferReceiverModifier 一致（PlayView 挂载时 isActive 固定为 true）
+    private func hasTransferAlertTakeover() -> Bool {
+        // 邀请确认 alert：pendingInvitation != nil 且 isActive（邀请仅接收方产生，无需 isSender 判断）
+        if PeerTransferManager.shared.pendingInvitation != nil {
+            return true
+        }
+        // 接收方完成/失败 alert：transferState 为 completed/failed 且非发送方
+        if !PeerTransferManager.shared.isSender {
+            switch PeerTransferManager.shared.transferState {
+            case .completed, .failed:
+                return true
+            default:
+                break
+            }
+        }
+        return false
+    }
+
+    /// 启动计划播完自动退出倒计时
+    private func startAutoExitCountdown() {
+        // 保留播放器外壳，停止音频与要点媒体：旧会话、待续播与要点媒体回调一并失效
+        stopAudio()
+        clearHighlightsMediaPreload()
+        // 撤销两个控制层自动隐藏定时器
+        overlayAutoHideTimer?.invalidate()
+        overlayAutoHideTimer = nil
+        controlBarAutoHideTimer?.invalidate()
+        controlBarAutoHideTimer = nil
+        // 清除过渡状态：已排队的主队列结果与延迟切换因过渡标识不满足而被拒绝
+        isTransitioning = false
+
+        showAutoExitCountdown = true
+        // 冗余赋值为有意防御：controller.start() 的契约已含初始 tick 回报，此处同步初始化仅兜底
+        countdownRemaining = Constants.PlayPlanAutoExit.countdownSeconds
+
+        let controller = autoExitController ?? AutoExitCountdownController()
+        autoExitController = controller
+        let started = controller.start(
+            seconds: Constants.PlayPlanAutoExit.countdownSeconds,
+            onTick: { countdownRemaining = $0 },
+            onExpire: { performAutoExit() }
+        )
+        guard started else {
+            // 重复启动被拒绝：走正常关闭
+            stopAndDismiss()
+            return
+        }
+        DebugLogManager.shared.directLog("计划播完倒计时开始: recordId=\(record?.id ?? "nil"), 剩余=\(countdownRemaining)秒")
+    }
+
+    /// 取消倒计时并正常关闭播放器
+    private func cancelAutoExitCountdown(reason: String) {
+        if autoExitController?.cancel() == true {
+            DebugLogManager.shared.directLog("计划播完倒计时取消: reason=\(reason)")
+        }
+        showAutoExitCountdown = false
+        stopAndDismiss()
+    }
+
+    /// 倒计时到期：同步校验通过后执行退出动作，不依赖异步操作或 onDisappear
+    private func performAutoExit() {
+        // 到期同步校验，任一失效走取消关闭路径
+        let failureReason: String?
+        if isClosing {
+            failureReason = "播放器已关闭"
+        } else if scenePhase != .active || UIApplication.shared.applicationState != .active {
+            failureReason = "应用不在前台"
+        } else if BackgroundMakeManager.shared.hasAnyActiveTask {
+            failureReason = "存在活动制作任务"
+        } else if hasActiveTransfer() {
+            failureReason = "传输进行中"
+        } else if hasTransferAlertTakeover() {
+            failureReason = "传输提示接管"
+        } else {
+            failureReason = nil
+        }
+        if let reason = failureReason {
+            cancelAutoExitCountdown(reason: reason)
+            return
+        }
+
+        os.Logger.audioPlayer.info("计划播完自动退出: 进程即将退出")
+        DebugLogManager.shared.directLog("计划播完自动退出: 进程即将退出")
+        // 同步资源清理（音频已在倒计时开始时停止，此处幂等兜底）
+        stopAudio()
+        clearHighlightsMediaPreload()
+        playbackTimer?.invalidate()
+        playbackTimer = nil
+        overlayAutoHideTimer?.invalidate()
+        overlayAutoHideTimer = nil
+        controlBarAutoHideTimer?.invalidate()
+        controlBarAutoHideTimer = nil
+        isClosing = true
+        exitAction()
+    }
+
+    // MARK: - 计划播完倒计时遮罩
+
+    /// 倒计时遮罩：正常方向呈现（旋转布局的同级视图）。全屏遮罩层吸收触摸，居中卡片仅保留取消按钮可交互。
+    private var autoExitCountdownOverlay: some View {
+        ZStack {
+            // 全屏遮罩：吸收底层所有触摸，防止穿透到播放控件/手势/进度条
+            Color.black.opacity(0.4)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+            VStack(spacing: scaled(16)) {
+                Text("播放计划已完成，\(countdownRemaining) 秒后自动退出")
+                    .font(Constants.Fonts.body.monospacedDigit())
+                    .foregroundColor(.primary)
+                    .multilineTextAlignment(.center)
+                Button("取消") {
+                    cancelAutoExitCountdown(reason: "用户取消")
+                }
+                .font(Constants.Fonts.navAction)
+                .foregroundColor(.blue)
+            }
+            .padding(scaled(20))
+            .background(
+                RoundedRectangle(cornerRadius: scaled(12))
+                    .fill(Color(.secondarySystemGroupedBackground))
+            )
+            .padding(.horizontal, scaled(32))
+        }
+        .transition(.opacity)
     }
 
     // MARK: - 连播切换
@@ -1005,11 +1331,13 @@ struct PlayView: View {
             let nextRecord = SessionRecordManager.shared.loadSession(id: nextId)
 
             DispatchQueue.main.async {
-                guard isTransitioning else { return }
+                guard isTransitioning, !isClosing else { return }
 
                 guard let nextRecord = nextRecord else {
                     // 加载失败，跳过尝试下一条
                     os.Logger.audioPlayer.warning("连播: 跳过加载失败的记录 id=\(nextId)")
+                    // 加载失败跳过：单向撤销本次呈现的队列资格
+                    planGate.revokeQueueEligibility()
                     currentQueueIndex = nextIndex
                     isTransitioning = false
                     advanceToNextRecord()
@@ -1021,11 +1349,13 @@ struct PlayView: View {
                 let remainingDelay = max(0, Constants.Playback.transitionMinDisplayDuration - elapsed)
 
                 DispatchQueue.main.asyncAfter(deadline: .now() + remainingDelay) {
-                    guard isTransitioning else { return }
+                    guard isTransitioning, !isClosing else { return }
 
                     // 切换到新记录
                     currentQueueIndex = nextIndex
                     record = nextRecord
+                    // 新记录开始播放前清空完成去重集合（另一处清空点在 startAudioSegment 的新播放器上任处），避免旧播放器释放后地址复用误拒新记录回调
+                    planGate.resetConsumedPlayers()
                     recordIsFromPreload = false
                     preloadedImages = nil
                     preloadedImageDataList = nil
@@ -1065,9 +1395,15 @@ struct PlayView: View {
     }
 
     private func stopAndDismiss() {
+        // 所有关闭入口先置关闭中，确保首页互斥释放回调只处理一次
+        guard !isClosing else { return }
+        isClosing = true
         isTransitioning = false
         stopAudio()
         clearHighlightsMediaPreload()
+        // 撤销倒计时（普通关闭路径不递归发起关闭）
+        autoExitController?.cancel()
+        showAutoExitCountdown = false
         onDismiss()
     }
 

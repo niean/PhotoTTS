@@ -1798,15 +1798,45 @@ struct ErrorView: View {
 }
 
 // MARK: - 音频播放器代理
+// 兼容扩展：同一代理按初始化方式适配不同调用方。
+// 旧入口（无参回调）保留以兼容既有调用方式；新入口透传 player/flag，
+// 并单独感知解码失败（不与"播放结束但未成功"混淆）。
 class AudioPlayerDelegate: NSObject, AVAudioPlayerDelegate {
-    private let onPlaybackFinished: () -> Void
-    
+    // 旧入口（无参回调）：播放结束（无论成败）触发，保留以兼容既有调用方式
+    private let onPlaybackFinished: (() -> Void)?
+    // 播放页入口：播放结束回调，原样透传 player 与 success 标记
+    private let onPlaybackFinishedWithResult: ((AVAudioPlayer, Bool) -> Void)?
+    // 播放页可选入口：解码失败回调，仅透传 player；未提供时保持原有行为（不处理）
+    private let onDecodeError: ((AVAudioPlayer) -> Void)?
+
     init(onPlaybackFinished: @escaping () -> Void) {
         self.onPlaybackFinished = onPlaybackFinished
+        self.onPlaybackFinishedWithResult = nil
+        self.onDecodeError = nil
         super.init()
     }
-    
+
+    // 播放页入口：标签与制作页入口保持区分，避免尾闭包误匹配
+    init(onPlaybackFinishedWithResult: @escaping (AVAudioPlayer, Bool) -> Void,
+         onDecodeError: ((AVAudioPlayer) -> Void)? = nil) {
+        self.onPlaybackFinished = nil
+        self.onPlaybackFinishedWithResult = onPlaybackFinishedWithResult
+        self.onDecodeError = onDecodeError
+        super.init()
+    }
+
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        onPlaybackFinished()
+        // 两个回调由所用初始化方法决定，互斥触发：至多一个非 nil，此处至多触发一个
+        if let onPlaybackFinished {
+            onPlaybackFinished()
+        } else if let onPlaybackFinishedWithResult {
+            onPlaybackFinishedWithResult(player, flag)
+        }
+    }
+
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        // 解码失败单独回调，不并入 audioPlayerDidFinishPlaying(successfully: false)；
+        // 未提供回调时保持原有行为（不处理）
+        onDecodeError?(player)
     }
 }

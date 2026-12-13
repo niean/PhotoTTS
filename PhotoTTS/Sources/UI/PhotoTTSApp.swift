@@ -148,6 +148,12 @@ struct PhotoTTSApp: App {
         // 初始化会话记录管理器，确保目录被创建
         _ = SessionRecordManager.shared
 
+        // 播放计划自动重生成：订阅未播记录变更事件（防抖+单飞在协调器内部）
+        PlayPlanAutoRegenerateCoordinator.shared.start()
+
+        // 播放计划开机一致性检查：冷启动后台比对未播记录与真实库状态，不一致时重建
+        PlayPlanAutoRegenerateCoordinator.shared.performLaunchCheck()
+
         // 初始化调试日志管理器，开始捕获日志
         _ = DebugLogManager.shared
         

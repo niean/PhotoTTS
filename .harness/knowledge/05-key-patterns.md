@@ -1,4 +1,4 @@
-<!-- SUMMARY: 关键模式：跨Tab协调/PlayView横竖屏/图片按需加载/OCR并发/全屏覆盖/多任务后台制作(OCR闸门)/默认会话保护/iPad适配/错误分层/防息屏/日志双写/播放记录传输(WiFi-Only门禁)/传输空间预检/记录筛选统一查询(最近制作) -->
+<!-- SUMMARY: 关键模式：跨Tab协调/PlayView横竖屏/图片按需加载/OCR并发/全屏覆盖/多任务后台制作(OCR闸门)/默认会话保护/iPad适配/错误分层/防息屏/日志双写/播放记录传输(WiFi-Only门禁)/传输空间预检/记录筛选统一查询(最近制作)/计划播完自动退出/播放计划快照 -->
 # 关键代码模式
 
 项目中反复出现但不易从单个文件推断的模式，供新功能实现时参照。
@@ -35,8 +35,22 @@ PlayerControlLayer 悬浮在图片之上（isOverlayVisible 控制显隐），�
 ### 连播队列
 queueRecordIds 参数（默认空），由 HomePageView 根据播放计划开关和记录是否在计划内选择不同策略：
 - 播放计划关闭或记录不在计划内：queueRecordIds = [id]（仅单条播放）
-- 播放计划开启且记录在计划内：通过 buildPlanQueue 构建（仅包含排序在起始记录之后的播放计划内记录，todoRecordIds 来自首页播放计划排序逻辑）
-播完后 advanceToNextRecord：过渡页面 -> 预加载 -> 自动播放。MakeView 不传队列。UI 文本显示为"计划内连播"。PlayHistoryManager 记录播放后发送 playHistoryDidUpdate，HomePageView 需刷新可见卡片播放统计并将已播记录实时移出 todoRecordIds（HomePagePlayPlanHelper.removingPlayedIds，与全量刷新 applySort 语义一致），卡片 playStatsText 中播放次数优先于待办样式，避免已播的计划内绘本仍显示为未读。
+- 播放计划开启且记录在计划内：经 buildHomePlanQueue 构建快照第1组后缀队列（位置跳过 + 重复保留，见"播放计划快照"）
+播完后 advanceToNextRecord：过渡页面 -> 预加载 -> 自动播放。MakeView 不传队列。UI 文本显示为"计划内连播"。PlayHistoryManager 记录播放后发送 playHistoryDidUpdate，HomePageView 刷新可见卡片播放统计并按快照派生结果即时更新卡片（第2+组未播成员保持隐藏，已播卡片播放次数优先于待办样式），避免已播的计划内绘本仍显示为未读。
+
+### 播放计划快照
+计划从"每日补入队列"重构为持久化分组快照 PlayPlanSnapshot（UserDefaults 单键 play_plan_snapshot，JSON Data，固定 .secondsSince1970 编解码，载荷结构见 04-data-boundaries.md）。生成：全库 metadata（无 30 天窗口），未播按 namePrefixDate 本地日升序分组，每个日期组保留全部未播（不足 N 本补已播、达到 N 本不再补）；已播填充组按权重 1/(playCount+1) 从共享无放回池采样（池耗尽重开一轮），优先保持组总时长 <= Constants.PlayPlanQueue.groupDurationLimitSeconds=1800；同一系列的已播记录全计划仅保留一个（优先不同系列，无可用时回退补足不产生空位；未分类回退值不参与限制，playPlanSeriesKey 单一口径，生成与重选共用）。组数 = max(7, 未播日期数)（Constants.PlayPlanQueue.minGroupCount）。仅"生成计划"按钮触发生成（存在有效快照时覆盖需确认），生成重置 completedDay；生成入口受总开关门禁（isPlayPlanMasterSwitchOn 严格读取，关闭时跳过生成），关闭总开关即经 clearPlayPlanSnapshot 清空快照（发布 playPlanSnapshotDidClear，首页/我的/计划页订阅重载），重新开启需再次生成。自动重生成：PlayPlanAutoRegenerateCoordinator（main actor 单例，应用启动 start() 订阅 sessionMetadataDidUpdate/sessionsDidImport）在开关开启且存在有效快照时，未播记录变更（新制作/传输导入/改名改日期，updateSession 成功后补发元数据通知）触发后台重生成；一致性靠 2 秒尾随防抖（批量导入合并）+ 单飞尾随（生成期间新事件完成后重跑）+ 未播投影比对跳过无变化提交（防无关事件重置当日配额）；updateSession 原本不发布元数据通知，改名触达计划与首页依赖该补发。开机一致性检查：应用启动经 performLaunchCheck 延迟 Constants.PlayPlanQueue.launchConsistencyCheckDelaySeconds=3 秒走同一 handleLibraryChanged 管线（进程生命周期至多安排一次，资格不满足不重试），兜底通知链路遗漏导致的计划与真实库不一致（成员删除/失效、未播转已播、遗漏未播未入计划三类，双向比对）。比对提交决策收口 coordinator.applyScannedLibraryState（四重守卫：资格、快照有效、expectedRevision 匹配、未播投影差异，全部通过才经 generatePlayPlanSnapshot 完整生成，结束 defer generationDidFinish 恰好一次）；投影比对用 unplayedDateProjection（仅 dayStart 非空组内 kind==.unplayed 成员 ID，随机已播补位不参与比对——整组比对会因补位采样随机性误提交，2026-12-15 修复）；扫描组经 buildPlayPlanGroups 三参数重载（确定性未播日期组，与 buildDefaultUnreadDateGroups 同源无采样），revision 与日历在后台调度前于主 actor 捕获。资格判定单一来源 SessionRecordManager.eligibleSupplementCandidates(in:statsMap:)（makeStatus 经 hasCompletedMakeStatus 收口，nil 视为已完成；排除内置默认会话与未命名记录，经 isUnnamedRecord 公开谓词），生成与重选共用。
+
+快照提交单一收口：所有变更（生成/重选/完成前移）经同一提交路径 校验 -> 编码 -> 单次 UserDefaults 写入 -> 发布一次 Constants.NotificationNames.playPlanSnapshotDidCommit；PlayPlanView 经通知驱动重载，避免多处直写偏好。generatedAt 语义：仅手动"生成计划"与自动重生成提交新快照时刷新，完成前移与重选沿用原值；PlayPlanView 脚注据此展示"当前计划生成于yyMMdd HH:mm"（POSIX 固定 24 小时制格式避免系统 12 小时制影响），分组自然更替不改变展示时间。页面展示路径（PlayPlanView 重载与 MeTabView 今日状态派生）为成员级按需同步加载 SessionRecordManager.loadPlayPlanMemberDisplayData(memberIds:)（快照成员体量有限，主线程直读逐会话 metadata.json/history.json，消除懒加载空白）；全库扫描路径（生成/重选候选池、首页派生）保留 loadPlayPlanMetadata 后台线程执行。
+
+首页快照派生：HomePageView 不维护独立计划状态，纯派生（HomePlanDerivation：isPlanActive/pinnedIds/hiddenIds；deriveHomePlanVisibility；applyingPlanOrdering；buildHomePlanQueue = 第1组后缀 + 位置跳过 + 重复保留）。开关开启但无有效快照时走 deriveDefaultPlanVisibility 默认未读日期分组（模拟计划展示：未读按 namePrefixDate 本地日从老到新分组，最老日期组置前、其余组未读隐藏、已播不分组；无快照即无计划语义，合成第1组卡片点击回退普通单条播放），有有效快照时沿用快照派生，开关关闭一律 .empty 基础展示（2026-12-13 教训：关闭时以空统计走默认分组派生会把全部记录判为未读、只留置前位），两路径共用 applyingPlanOrdering。计划页同口径：开关开启且未生成时经 buildDefaultUnreadDateGroups（与生成共用 eligiblePlayPlanRecords 资格口径与组内排序）后台合成默认分组预览渲染（带代际守卫，不落盘）；今日状态维持既有"预计 X 分钟"模式——无快照时经 PlayPlanTodayStatus.deriveFromDefaultGroups 以默认分组第 1 组（最老未读日期）可用成员时长和派生，与快照派生同口径（我的页行摘要共用，MeTabView 无快照时走后台默认分组派生）。发布门禁 isBatchResultCurrent 覆盖生成/筛选/Tab切换/revision/本地日变化，过期批次不发布；门禁依赖的视图 planRevision 必须在 loadBatch 捕获块从持久化快照种子化（seededPlanRevision），否则首次加载"捕获修订 vs nil"恒失败、isLoading 永不清除（首页卡加载中，2026-12-13 教训）。第1组可用成员置顶于筛选结果之前（沿用既有卡片样式，无新增计划角标）；第2+组未播隐藏、已播正常展示；同一 ID 仅一张卡片。播放请求互斥沿用 PlanPlaybackRequestCoordinator（UUID 令牌，禁用对象地址防 P008）+ AppState.isPlayViewActive。
+
+每日配额与完成升序：每日仅第1组可播/可展示；第1组未播成员全部变已播（且未播数 > 0，纯已播组/空组永不自动完成）时写入 completedDay=今天、删除第1组、其余组前移（不重采样、不补流）。当日完成后恢复正常首页排序、允许单条播放，但所有组的未播 ID 保持隐藏。完成判定挂钩 PlayHistoryManager.recordPlay 在历史追加之后（主开关 play_plan_enabled 门控，关闭时冻结），独立于首页可见性。末组完成可能写入零组快照（读为无效，计划页提示重新生成）。
+
+生成/重选 epoch 防护：PlayPlanView 以 action epoch 守卫异步结果回写，过期动作结果不应用；重选（重选）是唯一的位置级变更：排除原 ID 与全部未播位，优先排除其他已播位，revision 校验防止并发覆盖。计划页成员标记：未播/已播·N次/已删除/失效；重名以短 ID 后缀区分。
+
+### 计划播完自动退出
+isPlanQueue 标志由 HomePageView 构建队列时随 PlayFromHomeItem 传入：队列非空且首项为所选记录才认定（含单条），错位/为空回退普通单条。PlayView 内 PlanAutoExitGate 保存本次呈现的队列资格（单向失效：手动下一条、加载失败跳过、音频失败继续、解码错误均撤销，成功结果不得恢复）与完成去重（consumeFinish 按播放器对象身份+会话令牌双校验，consume 前置；新 AVAudioPlayer 赋值处重置已消费集合，防地址复用误判）。队列末项自然播完且开关开启时启动倒计时（AutoExitCountdownController，时钟/调度可注入），到期同步核验前台活跃且无进行中制作/传输，通过后调用可注入 exitAction（生产 exit(0)）。开关持久化 UserDefaults 键 play_plan_auto_exit_enabled，读取统一走 SettingsManager.playPlanAutoExitEnabled()（严格布尔：非桥接布尔按关闭处理）。倒计时期间遮罩阻断底层交互与 VoiceOver，传输邀请/接收提示 alert 接管时取消倒计时并正常关闭播放器。
 
 ### 播放互斥
 AppState.isPlayViewActive 全局标志，任意时刻只允许一个记录播放。三个触发点打开前检查，为 true 时拒绝。
@@ -117,7 +131,7 @@ private func scaled(_ value: CGFloat) -> CGFloat {
 - 字体：统一通过 `Constants.Fonts` 引用（详见 ./03-conventions.md 字体章节）。自适应字体内部调 `DeviceScale.adaptiveSize`，固定字体不随设备缩放
 - 全项目无 isPad 三元表达式控制尺寸，统一走 adaptiveSize
 
-覆盖范围：主要 UI 视图和组件（PlayView/MakeView/SettingsView/HomePageView/SessionRecordListView/MakeHistoryView/PlayHistoryView/DebugLogView/CustomNavigationBar/MeTabView/SessionRecordDetailView/DeviceTransferView/TransferReceiverModifier/PaginationControl/LandscapeTipOverlay/EndPictManagementView/PlaybackSettingsView/RecordAnalysisView/RealTimeMonitorView/CoverEditView/SessionSearchBar 等），新增 UI 文件应沿用同一模式。
+覆盖范围：主要 UI 视图和组件（PlayView/MakeView/SettingsView/HomePageView/SessionRecordListView/MakeHistoryView/PlayHistoryView/DebugLogView/CustomNavigationBar/MeTabView/SessionRecordDetailView/DeviceTransferView/TransferReceiverModifier/PaginationControl/LandscapeTipOverlay/EndPictManagementView/PlayPlanView/RecordAnalysisView/RealTimeMonitorView/CoverEditView/SessionSearchBar 等），新增 UI 文件应沿用同一模式。
 
 ## 模式十一：错误分层（Error Layering）
 
@@ -178,6 +192,7 @@ os.Logger 在非调试环境（设备独立运行、不连接 Xcode）下，`.in
 - 接收方通过 receiverExistingSessionIDs 在接受邀请时保存本地已有 sessionID，供传输完成后 applyHistoryPackage 使用（pendingInvitation 在接受后即被清除）
 - cancelTransfer() / reset() 时清空 currentTransferMode 和 receiverExistingSessionIDs，先 reject 未处理的 pendingInvitation 再置 nil（避免发送方等待超时），但不关闭全局防息屏
 - 接收方 didReceiveInvitationFromPeer 中检测 transferState 为 .completed/.failed 时，自动清理 stale 状态（teardownSession + createSession + 状态重置），确保同一 MCPeerID 可重新连接
+- playOnly 播放历史应用成功后经 PeerTransferManager.notifyPlayHistoryApplied(importedCount:) 统一通知收口（received>0 才发布）：发布 playHistoryDidUpdate（计划页/我的页刷新）+ sessionsDidImport（首页刷新 + PlayPlanAutoRegenerateCoordinator 自动重生成），并调度 PlayHistoryManager.schedulePlayPlanCompletionCheck（第 1 组未播全部变已播时完成升序），口径对齐正常播放 recordPlay；接收中断恢复的 playOnly 分支同样走该收口，full 模式分支仍直发 sessionsDidImport
 - DeviceTransferView.onDisappear 中 reset() 后延迟重启 startAdvertising()，确保设备可被附近设备发现
 
 涉及文件：PeerTransferManager.swift（TransferMode / mode 字段 / invitePeerWithStats / invitePeerPlayOnly / sendPlayHistory / 模式分支）、SessionRecordManager.swift（packageHistoryFilesOnly / applyHistoryPackage）、SessionRecordListView.swift（菜单入口）、DeviceTransferView.swift（transferMode 参数）、TransferReceiverModifier.swift（按模式切换 UI 文案）。

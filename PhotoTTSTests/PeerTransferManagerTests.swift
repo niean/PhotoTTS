@@ -44,6 +44,30 @@ final class PeerTransferManagerTests: XCTestCase {
         XCTAssertEqual(decoded.sessionIDs, [])
     }
 
+    // MARK: - playOnly 播放历史应用通知
+
+    func testNotifyPlayHistoryAppliedPostsNotifications() {
+        let manager = PeerTransferManager.shared
+        let historyExpectation = expectation(forNotification: Constants.NotificationNames.playHistoryDidUpdate, object: nil)
+        let importExpectation = expectation(forNotification: Constants.NotificationNames.sessionsDidImport, object: nil)
+
+        manager.notifyPlayHistoryApplied(importedCount: 1)
+
+        wait(for: [historyExpectation, importExpectation], timeout: 2.0)
+    }
+
+    func testNotifyPlayHistoryAppliedSkipsWhenNothingImported() {
+        let manager = PeerTransferManager.shared
+        let historyExpectation = expectation(forNotification: Constants.NotificationNames.playHistoryDidUpdate, object: nil)
+        historyExpectation.isInverted = true
+        let importExpectation = expectation(forNotification: Constants.NotificationNames.sessionsDidImport, object: nil)
+        importExpectation.isInverted = true
+
+        manager.notifyPlayHistoryApplied(importedCount: 0)
+
+        wait(for: [historyExpectation, importExpectation], timeout: 1.0)
+    }
+
     // MARK: - Storage Precheck
 
     func testStorageInsufficientControlMessageCoding() throws {

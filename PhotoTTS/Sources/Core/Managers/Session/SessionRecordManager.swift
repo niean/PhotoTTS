@@ -166,6 +166,20 @@ class SessionRecordManager {
     private static func isUnnamedSession(_ metadata: SessionRecordMetadata) -> Bool {
         metadata.name.contains("未命名")
     }
+
+    /// 未命名记录公开判定（播放计划资格单一来源）：首页复核与补入候选共用
+    /// - Parameter metadata: 会话记录元数据
+    /// - Returns: 名称含「未命名」时为 true
+    static func isUnnamedRecord(_ metadata: SessionRecordMetadata) -> Bool {
+        isUnnamedSession(metadata)
+    }
+
+    /// 制作完成状态公开判定（播放计划资格单一来源）：makeStatus == nil 视为旧数据已完成
+    /// - Parameter metadata: 会话记录元数据
+    /// - Returns: 已完成时为 true
+    static func hasCompletedMakeStatus(_ metadata: SessionRecordMetadata) -> Bool {
+        metadata.makeStatus == nil || metadata.makeStatus == .completed
+    }
     
     /// 会话记录存储根目录（内部访问）
     var sessionsDirectory: URL {
@@ -846,6 +860,42 @@ class SessionRecordManager {
         metadataCache = nil
     }
 
+    /// 共用磁盘元数据读取：枚举会话目录并解码 metadata.json，损坏文件跳过
+    /// 不含缓存、过滤与排序，供 getAllSessionMetadata 与 loadPlayPlanMetadata 共用；
+    /// 目录读取失败记录日志，列表为空时回退内置默认会话
+    private func readDiskMetadataListWithFallback() -> [SessionRecordMetadata] {
+        var metadataList: [SessionRecordMetadata] = []
+
+        do {
+            let contents = try fileManager.contentsOfDirectory(at: sessionsDirectory, includingPropertiesForKeys: [.isDirectoryKey], options: [])
+
+            for url in contents {
+                guard let resourceValues = try? url.resourceValues(forKeys: [.isDirectoryKey]),
+                      resourceValues.isDirectory == true else {
+                    continue
+                }
+
+                let metadataURL = url.appendingPathComponent("metadata.json")
+                if fileManager.fileExists(atPath: metadataURL.path) {
+                    if let data = try? Data(contentsOf: metadataURL),
+                       let metadata = try? JSONDecoder().decode(SessionRecordMetadata.self, from: data) {
+                        metadataList.append(metadata)
+                    }
+                }
+            }
+        } catch {
+            logger.error("读取会话记录列表失败: \(error.localizedDescription)")
+        }
+
+        // 用户无记录时，展示内置默认会话
+        if metadataList.isEmpty, let bundledMetadata = loadBundledDefaultSessionMetadata() {
+            metadataList.append(bundledMetadata)
+            logger.info("用户无记录，展示内置默认会话")
+        }
+
+        return metadataList
+    }
+
     func getAllSessionMetadata(
         sortMode: HomeSessionSortMode = .list,
         excludeUnnamed: Bool = false,
@@ -859,48 +909,59 @@ class SessionRecordManager {
             return Self.sortSessionMetadata(cached, by: sortMode)
         }
 
-        var metadataList: [SessionRecordMetadata] = []
-        
-        do {
-            let contents = try fileManager.contentsOfDirectory(at: sessionsDirectory, includingPropertiesForKeys: [.isDirectoryKey], options: [])
-            
-            for url in contents {
-                guard let resourceValues = try? url.resourceValues(forKeys: [.isDirectoryKey]),
-                      resourceValues.isDirectory == true else {
-                    continue
-                }
-                
-                let metadataURL = url.appendingPathComponent("metadata.json")
-                if fileManager.fileExists(atPath: metadataURL.path) {
-                    if let data = try? Data(contentsOf: metadataURL),
-                       let metadata = try? JSONDecoder().decode(SessionRecordMetadata.self, from: data) {
-                        metadataList.append(metadata)
-                    }
-                }
-            }
-            
-            let callerTag = caller.isEmpty ? "" : " (caller=\(caller))"
-            logger.info("加载了 \(metadataList.count) 条会话记录元数据\(callerTag)")
-            
-        } catch {
-            logger.error("读取会话记录列表失败: \(error.localizedDescription)")
-        }
-        
-        // 用户无记录时，展示内置默认会话
-        if metadataList.isEmpty, let bundledMetadata = loadBundledDefaultSessionMetadata() {
-            metadataList.append(bundledMetadata)
-            logger.info("用户无记录，展示内置默认会话")
-        }
+        var metadataList = readDiskMetadataListWithFallback()
+
+        let callerTag = caller.isEmpty ? "" : " (caller=\(caller))"
+        logger.info("加载了 \(metadataList.count) 条会话记录元数据\(callerTag)")
 
         if excludeUnnamed {
             metadataList.removeAll(where: shouldExcludeFromHome)
         }
-        
+
         // 写入短时效缓存
         metadataCache = metadataList
         metadataCacheTime = Date()
-        
+
         return Self.sortSessionMetadata(metadataList, by: sortMode)
+    }
+
+    /// 读取设备上全部会话元数据的后台快照（播放计划专用入口）
+    /// 直接读取磁盘 .list 元数据，不经过首页筛选，也不读写短时效 metadataCache；
+    /// 保留内置默认记录回退与现有排序，资格过滤由消费方在拿到快照后明确执行
+    /// - Parameter caller: 调用方标识，用于日志
+    /// - Returns: 会话记录元数据数组（按 .list 排序）
+    func loadPlayPlanMetadata(caller: String) -> [SessionRecordMetadata] {
+        let metadataList = readDiskMetadataListWithFallback()
+
+        let callerTag = caller.isEmpty ? "" : " (caller=\(caller))"
+        logger.info("播放计划元数据快照: \(metadataList.count) 条\(callerTag)")
+
+        return Self.sortSessionMetadata(metadataList, by: .list)
+    }
+
+    /// 播放计划展示数据按需加载：仅读取指定成员 ID 的会话元数据与播放统计（同步方法）
+    /// 快照成员体量有限（组数与 N 均有上限），逐会话直读盘可在主线程同步完成，
+    /// 供页面消除懒加载空白；全库扫描路径保留给生成/重选/首页派生（后台线程）
+    /// - Parameter memberIds: 成员来源 ID（内部按 ID 去重）
+    /// - Returns: 元数据映射与播放统计映射；元数据缺失或损坏的 ID 不在映射中（可用性按已删除处理）
+    func loadPlayPlanMemberDisplayData(
+        memberIds: [String]
+    ) -> (metadataMap: [String: SessionRecordMetadata], statsMap: [String: PlayStatInfo]) {
+        var metadataMap: [String: SessionRecordMetadata] = [:]
+        var seenIds = Set<String>()
+        for id in memberIds where !seenIds.contains(id) {
+            seenIds.insert(id)
+            let metadataURL = sessionsDirectory
+                .appendingPathComponent(id, isDirectory: true)
+                .appendingPathComponent("metadata.json")
+            guard let data = try? Data(contentsOf: metadataURL),
+                  let metadata = try? JSONDecoder().decode(SessionRecordMetadata.self, from: data) else {
+                continue
+            }
+            metadataMap[id] = metadata
+        }
+        let statsMap = loadPlayStats(sessionIds: Array(metadataMap.keys))
+        return (metadataMap, statsMap)
     }
     
     /// 查询会话记录元数据（支持搜索过滤）
@@ -1114,6 +1175,7 @@ class SessionRecordManager {
         }
     }
 
+    /// .list 模式的基准比较（primary 倒序，secondary 与名称升序），快照组内成员排序复用
     private static func compareMetadata(
         _ lhs: SessionRecordMetadata,
         _ rhs: SessionRecordMetadata,
@@ -2839,9 +2901,17 @@ public struct EndPictQueueInfo {
         )
 
         let result = saveSession(updatedRecord)
+        if result.success {
+            // 名称变更影响日期/系列派生（未播记录改日期等）：发布元数据更新供首页/计划页与自动重生成消费
+            NotificationCenter.default.post(
+                name: Constants.NotificationNames.sessionMetadataDidUpdate,
+                object: nil,
+                userInfo: ["sessionId": id]
+            )
+        }
         return result.success
     }
-    
+
     // MARK: - 删除会话记录
     
     /// 删除会话记录
@@ -4211,7 +4281,7 @@ public struct EndPictQueueInfo {
                 break
             }
             // makeStatus == nil 表示旧数据（已完成），makeStatus == .completed 表示已完成
-            if metadata.makeStatus == nil || metadata.makeStatus == .completed {
+            if hasCompletedMakeStatus(metadata) {
                 queue.append(metadata.id)
             }
         }
@@ -4219,32 +4289,860 @@ public struct EndPictQueueInfo {
         return queue
     }
 
-    /// 从指定记录开始，收集播放计划内的后续已完成记录 ID 列表
-    /// - Parameters:
-    ///   - startId: 起始记录 ID
-    ///   - metadataList: 所有记录元数据列表（按首页排序顺序）
-    ///   - todoRecordIds: 当前播放计划内的记录 ID 集合
-    /// - Returns: 连播队列 ID 列表（含起始记录）
-    static func buildPlanQueue(from startId: String, in metadataList: [SessionRecordMetadata], todoRecordIds: Set<String>) -> [String] {
-        guard let startIndex = metadataList.firstIndex(where: { $0.id == startId }) else {
-            return []
+    // MARK: - 播放计划目标本数配置
+
+    /// 严格读取补入目标本数 N
+    /// 缺键、布尔、字符串、非整数、非有限及越界值统一返回缺省值 2
+    /// UserDefaults 桥接后 Swift Bool 落盘为 CFBoolean，与普通 NSNumber 的 CFTypeID 不同，据此拒绝布尔隐式转换
+    /// - Parameter defaults: 读取的 UserDefaults 实例，默认 standard
+    /// - Returns: 有效范围内的 N；非法时返回缺省值
+    @MainActor
+    static func playPlanQueueTargetCount(defaults: UserDefaults = .standard) -> Int {
+        let defaultValue = Constants.PlayPlanQueue.targetCountDefault
+        guard let object = defaults.object(forKey: Constants.UserDefaultsKeys.playPlanQueueTargetCount) else {
+            return defaultValue
         }
+        guard let number = object as? NSNumber else {
+            return defaultValue
+        }
+        // 拒绝布尔值
+        if CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return defaultValue
+        }
+        let doubleValue = number.doubleValue
+        // 拒绝非有限、非整数及超出 Int 表达范围的数值
+        guard doubleValue.isFinite,
+              doubleValue == doubleValue.rounded(.towardZero),
+              let intValue = Int(exactly: doubleValue),
+              Constants.PlayPlanQueue.targetCountRange.contains(intValue) else {
+            return defaultValue
+        }
+        return intValue
+    }
 
-        var queue: [String] = []
+    /// 设置补入目标本数 N
+    /// 越界输入忽略并返回当前有效值；实际发生变更时写入，相同值不写入
+    /// - Parameters:
+    ///   - value: 目标本数
+    ///   - defaults: 写入的 UserDefaults 实例，默认 standard
+    /// - Returns: 设置后的有效值
+    @discardableResult
+    @MainActor
+    static func setPlayPlanQueueTargetCount(_ value: Int, defaults: UserDefaults = .standard) -> Int {
+        guard Constants.PlayPlanQueue.targetCountRange.contains(value) else {
+            return playPlanQueueTargetCount(defaults: defaults)
+        }
+        let current = playPlanQueueTargetCount(defaults: defaults)
+        guard current != value else {
+            return value
+        }
+        defaults.set(value, forKey: Constants.UserDefaultsKeys.playPlanQueueTargetCount)
+        return value
+    }
 
-        for i in startIndex..<metadataList.count {
-            let metadata = metadataList[i]
-            guard todoRecordIds.contains(metadata.id) else {
+    // MARK: - 播放计划补入候选
+
+    /// 播放计划已播候选资格判定（分组生成与重选共用的唯一资格来源）
+    /// 只依据元数据与统计判定资格，不读取偏好
+    /// - Parameters:
+    ///   - metadata: 全部记录元数据快照
+    ///   - statsMap: 播放统计（ID 到统计信息）
+    /// - Returns: 合格候选，按播放次数、名称、ID 升序排序
+    static func eligibleSupplementCandidates(
+        in metadata: [SessionRecordMetadata],
+        statsMap: [String: PlayStatInfo]
+    ) -> [PlanSupplementCandidate] {
+        var seenIds = Set<String>()
+        var result: [PlanSupplementCandidate] = []
+        for item in metadata {
+            // 内置默认会话与未命名记录不具备补入资格
+            guard !item.isDefault, !isUnnamedSession(item) else {
                 continue
             }
-            // makeStatus == nil 表示旧数据（已完成），makeStatus == .completed 表示已完成
-            if metadata.makeStatus == nil || metadata.makeStatus == .completed {
-                queue.append(metadata.id)
+            // 仅接受已完成记录；makeStatus == nil 表示旧数据（已完成）
+            guard hasCompletedMakeStatus(item) else {
+                continue
+            }
+            // 只有读到正数播放次数的记录有资格
+            guard let stat = statsMap[item.id], stat.playCount > 0 else {
+                continue
+            }
+            // 按 ID 唯一化，重复 ID 保留首个出现位置
+            guard seenIds.insert(item.id).inserted else {
+                continue
+            }
+            result.append(PlanSupplementCandidate(id: item.id, name: item.name, playCount: stat.playCount))
+        }
+        return result.sorted { lhs, rhs in
+            if lhs.playCount != rhs.playCount {
+                return lhs.playCount < rhs.playCount
+            }
+            if lhs.name != rhs.name {
+                return lhs.name < rhs.name
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
+    // MARK: - 播放计划快照（分组）
+
+    /// 有效时长：元数据缺失、非有限或负值按零处理
+    /// 分组生成、重选与页面时长汇总共用的唯一口径
+    static func effectiveAudioDuration(
+        _ id: String,
+        metadataMap: [String: SessionRecordMetadata]
+    ) -> TimeInterval {
+        guard let duration = metadataMap[id]?.audioDuration, duration.isFinite, duration > 0 else {
+            return 0
+        }
+        return duration
+    }
+
+    /// 已播系列限制键：候选的系列名；无法提取系列（未分类）不是真实系列，返回 nil 不参与限制
+    /// 分组生成与重选共用的唯一口径
+    private static func playPlanSeriesKey(
+        _ id: String,
+        metadataMap: [String: SessionRecordMetadata]
+    ) -> String? {
+        guard let series = metadataMap[id]?.seriesName,
+              series != Constants.GroupDisplay.uncategorizedLabel else {
+            return nil
+        }
+        return series
+    }
+
+    /// 快照结构校验：零组（除非显式允许）、空成员 ID、日期组与纯已播组排布异常
+    /// 完成标记是否匹配今天不参与结构校验；少于最少组数是完成升序后的合法状态
+    /// - Parameters:
+    ///   - snapshot: 待校验快照
+    ///   - allowZeroGroups: 完成升序删除最后一组时允许零组快照
+    /// - Returns: 首个命中的结构错误；结构合法时返回 nil
+    private static func validatePlayPlanSnapshotStructure(
+        _ snapshot: PlayPlanSnapshot,
+        allowZeroGroups: Bool = false
+    ) -> PlayPlanSnapshotInvalidReason? {
+        if snapshot.groups.isEmpty {
+            return allowZeroGroups ? nil : .zeroGroups
+        }
+        var previousDayStart: Date?
+        var sawPurePlayedGroup = false
+        for group in snapshot.groups {
+            if group.members.contains(where: { $0.id.isEmpty }) {
+                return .emptyMemberId
+            }
+            if let dayStart = group.dayStart {
+                // 日期组不可出现在纯已播组之后，日期须严格递增且不重复
+                if sawPurePlayedGroup {
+                    return .invalidGroupStructure
+                }
+                if let previousDayStart, dayStart <= previousDayStart {
+                    return .invalidGroupStructure
+                }
+                // 日期组至少保留一个未播成员
+                if group.members.isEmpty {
+                    return .invalidGroupStructure
+                }
+                previousDayStart = dayStart
+            } else {
+                sawPurePlayedGroup = true
             }
         }
-
-        return queue
+        return nil
     }
+
+    /// 写入快照载荷（JSON Data），集中提交的唯一落盘入口
+    @MainActor
+    static func savePlayPlanSnapshot(_ payload: Data, defaults: UserDefaults = .standard) {
+        defaults.set(payload, forKey: Constants.UserDefaultsKeys.playPlanSnapshot)
+    }
+
+    /// 清除播放计划快照并发布清除通知（关闭总开关时调用，重新开启需重新生成计划）
+    /// 键不存在时为无操作，不发布通知
+    @MainActor
+    static func clearPlayPlanSnapshot(defaults: UserDefaults = .standard) {
+        guard defaults.object(forKey: Constants.UserDefaultsKeys.playPlanSnapshot) != nil else {
+            return
+        }
+        defaults.removeObject(forKey: Constants.UserDefaultsKeys.playPlanSnapshot)
+        NotificationCenter.default.post(name: Constants.NotificationNames.playPlanSnapshotDidClear, object: nil)
+        os.Logger.sessionRecord.info("播放计划快照已清除")
+    }
+
+    /// 播放计划总开关严格布尔读取（与 PlayHistoryManager 完成钩子同一口径，见 DEBT026）
+    private static func isPlayPlanMasterSwitchOn(defaults: UserDefaults) -> Bool {
+        guard let object = defaults.object(forKey: Constants.UserDefaultsKeys.playPlanEnabled) else {
+            return Constants.UserDefaultsKeys.playPlanEnabledDefault
+        }
+        guard let number = object as? NSNumber,
+              String(cString: number.objCType) == "c" else {
+            return false
+        }
+        return number.boolValue
+    }
+
+    /// 读取播放计划快照：区分缺键、有效与无效载荷；无效时不删除已存储字节
+    @MainActor
+    static func loadPlayPlanSnapshot(defaults: UserDefaults = .standard) -> PlayPlanSnapshotReadResult {
+        guard let object = defaults.object(forKey: Constants.UserDefaultsKeys.playPlanSnapshot) else {
+            return .missing
+        }
+        guard let data = object as? Data else {
+            os.Logger.sessionRecord.warning("播放计划快照载荷类型无效")
+            return .invalid(.notData)
+        }
+        // 先探测版本，区分未知版本与解码失败
+        guard let probe = try? PlayPlanSnapshotCodec.decoder.decode(PlayPlanSnapshotVersionProbe.self, from: data) else {
+            os.Logger.sessionRecord.warning("播放计划快照解码失败")
+            return .invalid(.decodeFailed)
+        }
+        guard probe.version == PlayPlanSnapshotFormat.current else {
+            os.Logger.sessionRecord.warning("播放计划快照版本未知: \(probe.version)")
+            return .invalid(.unknownVersion)
+        }
+        guard let snapshot = try? PlayPlanSnapshotCodec.decoder.decode(PlayPlanSnapshot.self, from: data) else {
+            os.Logger.sessionRecord.warning("播放计划快照解码失败")
+            return .invalid(.decodeFailed)
+        }
+        if let reason = validatePlayPlanSnapshotStructure(snapshot) {
+            os.Logger.sessionRecord.warning("播放计划快照结构无效: \(String(describing: reason))")
+            return .invalid(reason)
+        }
+        return .valid(snapshot)
+    }
+
+    /// 集中提交：校验并编码完整结果，成功后一次替换并发布快照提交通知
+    /// 每次成功提交生成新修订；校验或编码失败时保留旧字节且不发布通知
+    /// - Parameters:
+    ///   - groups: 有序分组（组序号由数组位置派生）
+    ///   - completedDay: 当日完成标记（本地日字符串 yyyy-MM-dd）
+    ///   - generatedAt: 生成时间（重选与完成升序沿用原快照的值）
+    ///   - defaults: 偏好存储实例，默认 standard
+    ///   - allowZeroGroups: 完成升序删除最后一组时允许零组快照
+    ///   - encodePayload: 编码闭包，供测试注入失败路径
+    /// - Returns: 已提交的快照（与落盘内容一致）；校验或编码失败时返回 nil
+    @MainActor
+    static func commitPlayPlanSnapshot(
+        groups: [PlayPlanSnapshotGroup],
+        completedDay: String?,
+        generatedAt: Date = Date(),
+        defaults: UserDefaults = .standard,
+        allowZeroGroups: Bool = false,
+        encodePayload: (PlayPlanSnapshot) throws -> Data = { try PlayPlanSnapshotCodec.encoder.encode($0) }
+    ) -> PlayPlanSnapshot? {
+        let snapshot = PlayPlanSnapshot(
+            version: PlayPlanSnapshotFormat.current,
+            revision: UUID().uuidString,
+            generatedAt: generatedAt,
+            completedDay: completedDay,
+            groups: groups
+        )
+        if let reason = validatePlayPlanSnapshotStructure(snapshot, allowZeroGroups: allowZeroGroups) {
+            os.Logger.sessionRecord.error("播放计划快照提交结构校验失败: \(String(describing: reason))")
+            return nil
+        }
+        let payload: Data
+        do {
+            payload = try encodePayload(snapshot)
+        } catch {
+            os.Logger.sessionRecord.error("播放计划快照编码失败: \(error.localizedDescription)")
+            return nil
+        }
+        savePlayPlanSnapshot(payload, defaults: defaults)
+        NotificationCenter.default.post(
+            name: Constants.NotificationNames.playPlanSnapshotDidCommit,
+            object: nil,
+            userInfo: ["revision": snapshot.revision]
+        )
+        os.Logger.sessionRecord.info("播放计划快照已提交: 组数=\(snapshot.groups.count)")
+        return snapshot
+    }
+
+    /// 组内未播成员排序：沿用 .list 基准比较（日期倒序、系列、名称），基准等价时按 ID 升序决胜
+    private static func orderedUnplayedMembers(_ items: [SessionRecordMetadata]) -> [PlayPlanSnapshotMember] {
+        let sorted = items.sorted { lhs, rhs in
+            if compareMetadata(lhs, rhs, primary: \.namePrefixDate, secondary: \.seriesName) {
+                return true
+            }
+            if compareMetadata(rhs, lhs, primary: \.namePrefixDate, secondary: \.seriesName) {
+                return false
+            }
+            return lhs.id < rhs.id
+        }
+        return sorted.map { PlayPlanSnapshotMember(id: $0.id, kind: .unplayed) }
+    }
+
+    /// 按 1/(Double(playCount)+1) 权重抽取一个候选（dart 小于累计权重命中，越界回退末位）
+    /// 调用方必须保证池非空；空池立即失败而不是回退末位产生越界崩溃
+    private static func weightedPick(
+        from pool: [PlanSupplementCandidate],
+        randomDouble: () -> Double
+    ) -> PlanSupplementCandidate {
+        precondition(!pool.isEmpty, "weightedPick 空池：调用方须先保证池非空")
+        let totalWeight = pool.reduce(0.0) { $0 + $1.weight }
+        let dart = randomDouble() * totalWeight
+        var cumulative = 0.0
+        var pickIndex = pool.count - 1
+        for (index, candidate) in pool.enumerated() {
+            cumulative += candidate.weight
+            if dart < cumulative {
+                pickIndex = index
+                break
+            }
+        }
+        return pool[pickIndex]
+    }
+
+    /// 播放计划合格记录按 ID 去重（资格优先判定后保留首次出现）：
+    /// 非内置默认、非未命名、制作完成（旧数据 nil 视为完成）
+    /// 分组生成与默认未播日期分组共用的唯一资格口径
+    private static func eligiblePlayPlanRecords(
+        in metadata: [SessionRecordMetadata]
+    ) -> [String: SessionRecordMetadata] {
+        var eligibleById: [String: SessionRecordMetadata] = [:]
+        for item in metadata {
+            guard !item.isDefault, !isUnnamedRecord(item), hasCompletedMakeStatus(item) else {
+                continue
+            }
+            if eligibleById[item.id] == nil {
+                eligibleById[item.id] = item
+            }
+        }
+        return eligibleById
+    }
+
+    /// 默认未播日期分组（未生成快照时的展示口径）：合格记录中无正数播放统计的记录
+    /// 按 namePrefixDate 本地日从老到新分组，组内沿用未播成员排序；
+    /// 不含纯已播填充与已播补入（无快照即无配额语义），仅供展示，不落盘
+    /// - Parameters:
+    ///   - metadata: 全库元数据
+    ///   - statsMap: 播放统计（缺 ID 代表无播放事件）
+    ///   - calendar: 本地日历，用于日期归组
+    /// - Returns: 有序日期分组（仅含未播成员）
+    static func buildDefaultUnreadDateGroups(
+        metadata: [SessionRecordMetadata],
+        statsMap: [String: PlayStatInfo],
+        calendar: Calendar
+    ) -> [PlayPlanSnapshotGroup] {
+        let eligibleById = eligiblePlayPlanRecords(in: metadata)
+        let isPlayed: (String) -> Bool = { (statsMap[$0]?.playCount ?? 0) > 0 }
+        var unreadByDay: [Date: [SessionRecordMetadata]] = [:]
+        for item in eligibleById.values where !isPlayed(item.id) {
+            let dayStart = calendar.startOfDay(for: item.namePrefixDate)
+            unreadByDay[dayStart, default: []].append(item)
+        }
+        return unreadByDay.keys.sorted().map { dayStart in
+            PlayPlanSnapshotGroup(
+                dayStart: dayStart,
+                members: orderedUnplayedMembers(unreadByDay[dayStart] ?? [])
+            )
+        }
+    }
+
+    /// 构建无采样的未播日期分组（纯算法，不落盘）
+    /// 开机一致性扫描的比对口径：与 buildDefaultUnreadDateGroups 同源，仅含未播日期组，
+    /// 无纯已播填充与已播补入，输出确定性结果供投影比对
+    /// - Parameters:
+    ///   - metadata: 全库元数据
+    ///   - statsMap: 播放统计（缺 ID 代表无播放事件）
+    ///   - calendar: 本地日历，用于日期归组
+    /// - Returns: 有序日期分组（仅含未播成员）
+    static func buildPlayPlanGroups(
+        metadata: [SessionRecordMetadata],
+        statsMap: [String: PlayStatInfo],
+        calendar: Calendar
+    ) -> [PlayPlanSnapshotGroup] {
+        buildDefaultUnreadDateGroups(metadata: metadata, statsMap: statsMap, calendar: calendar)
+    }
+
+    /// 构建播放计划分组（纯算法，不落盘）
+    /// 日期组按生成时本地日从老到新排列并完整保留未播；不足最少组数以纯已播组填充；
+    /// 已播候选全计划共用无放回池，按组顺序消耗，池耗尽才重开下一轮；
+    /// 同一系列的已播记录全计划仅保留一个（优先不同系列，无可用时回退补足；未分类不参与限制）
+    /// - Parameters:
+    ///   - metadata: 全库元数据（生成请求开始时捕获的后台快照）
+    ///   - statsMap: 播放统计（缺 ID 代表无播放事件）
+    ///   - targetCount: 生成请求开始时捕获的补入目标本数 N
+    ///   - calendar: 生成时的本地日历，用于日期归组
+    ///   - randomDouble: [0,1) 随机源
+    /// - Returns: 有序分组，组数 = max(最少组数, 含未播日期数)
+    static func buildPlayPlanGroups(
+        metadata: [SessionRecordMetadata],
+        statsMap: [String: PlayStatInfo],
+        targetCount: Int,
+        calendar: Calendar,
+        randomDouble: () -> Double
+    ) -> [PlayPlanSnapshotGroup] {
+        // 合格记录按 ID 去重（资格口径见 eligiblePlayPlanRecords）
+        let eligibleById = eligiblePlayPlanRecords(in: metadata)
+
+        // 按正数播放次数区分已播与未播
+        let isPlayed: (String) -> Bool = { (statsMap[$0]?.playCount ?? 0) > 0 }
+
+        // 未播按本地日归组，日期从老到新
+        var unplayedByDay: [Date: [SessionRecordMetadata]] = [:]
+        for item in eligibleById.values where !isPlayed(item.id) {
+            let dayStart = calendar.startOfDay(for: item.namePrefixDate)
+            unplayedByDay[dayStart, default: []].append(item)
+        }
+        var groups: [PlayPlanSnapshotGroup] = unplayedByDay.keys.sorted().map { dayStart in
+            PlayPlanSnapshotGroup(
+                dayStart: dayStart,
+                members: orderedUnplayedMembers(unplayedByDay[dayStart] ?? [])
+            )
+        }
+
+        // 日期数不足最少组数时以纯已播组填充
+        let pureGroupCount = max(Constants.PlayPlanQueue.minGroupCount, groups.count) - groups.count
+        if pureGroupCount > 0 {
+            groups.append(
+                contentsOf: Array(repeating: PlayPlanSnapshotGroup(dayStart: nil, members: []), count: pureGroupCount)
+            )
+        }
+
+        // 已播候选沿用资格规则（已按播放次数、名称、ID 升序排序）
+        let playedCandidates = eligibleSupplementCandidates(in: metadata, statsMap: statsMap)
+        var pool = playedCandidates
+        // 全计划已放置已播成员的系列集合：同一系列的已播记录全计划仅保留一个
+        var usedSeries = Set<String>()
+
+        func pickPlayed(groupDuration: TimeInterval) -> PlanSupplementCandidate? {
+            if pool.isEmpty {
+                // 当前轮耗尽，重开下一轮无放回采样
+                pool = playedCandidates
+            }
+            guard !pool.isEmpty else {
+                return nil
+            }
+            // 系列偏好：与已放置已播成员不同系列的候选；无系列（未分类）不参与限制
+            let seriesUnused = pool.filter {
+                playPlanSeriesKey($0.id, metadataMap: eligibleById).map { !usedSeries.contains($0) } ?? true
+            }
+            func fitting(in candidates: [PlanSupplementCandidate]) -> [PlanSupplementCandidate] {
+                candidates.filter {
+                    groupDuration + effectiveAudioDuration($0.id, metadataMap: eligibleById)
+                        <= Constants.PlayPlanQueue.groupDurationLimitSeconds
+                }
+            }
+            // 偏好层级：系列不同且时长合规 > 系列不同 > 时长合规 > 当前池；
+            // 后层均为回退路径，不产生空位（与时长约束的补足先例一致）
+            let target: [PlanSupplementCandidate]
+            let preferredFitting = fitting(in: seriesUnused)
+            if !preferredFitting.isEmpty {
+                target = preferredFitting
+            } else if !seriesUnused.isEmpty {
+                target = seriesUnused
+            } else {
+                let fittingPool = fitting(in: pool)
+                target = fittingPool.isEmpty ? pool : fittingPool
+            }
+            let picked = weightedPick(from: target, randomDouble: randomDouble)
+            pool.removeAll { $0.id == picked.id }
+            if let series = playPlanSeriesKey(picked.id, metadataMap: eligibleById) {
+                usedSeries.insert(series)
+            }
+            return picked
+        }
+
+        for index in groups.indices {
+            var groupDuration = groups[index].members.reduce(TimeInterval(0)) {
+                $0 + effectiveAudioDuration($1.id, metadataMap: eligibleById)
+            }
+            let needed = max(0, targetCount - groups[index].members.count)
+            for _ in 0..<needed {
+                guard let picked = pickPlayed(groupDuration: groupDuration) else {
+                    break
+                }
+                groups[index].members.append(PlayPlanSnapshotMember(id: picked.id, kind: .played))
+                groupDuration += effectiveAudioDuration(picked.id, metadataMap: eligibleById)
+            }
+        }
+        return groups
+    }
+
+    /// 生成播放计划快照并集中提交（成功生成清除当日完成标记）
+    /// N 与本地日历由调用方在生成请求开始时捕获传入，后台读取期间 Stepper 变化只供下次请求
+    /// - Parameters:
+    ///   - metadata: 全库元数据
+    ///   - statsMap: 播放统计（缺 ID 代表无播放事件）
+    ///   - targetCount: 生成请求开始时捕获的补入目标本数 N
+    ///   - calendar: 生成时的本地日历
+    ///   - now: 生成时刻
+    ///   - defaults: 偏好存储实例，默认 standard
+    ///   - randomDouble: [0,1) 随机源
+    ///   - encodePayload: 编码闭包，供测试注入失败路径
+    /// - Returns: 已提交的快照；构建校验、结构校验或编码失败时返回 nil
+    @MainActor
+    static func generatePlayPlanSnapshot(
+        metadata: [SessionRecordMetadata],
+        statsMap: [String: PlayStatInfo],
+        targetCount: Int,
+        calendar: Calendar,
+        now: Date = Date(),
+        defaults: UserDefaults = .standard,
+        randomDouble: () -> Double = { Double.random(in: 0..<1) },
+        encodePayload: (PlayPlanSnapshot) throws -> Data = { try PlayPlanSnapshotCodec.encoder.encode($0) }
+    ) -> PlayPlanSnapshot? {
+        // 总开关关闭时不生成（关闭即清空快照，重开需重新生成）；主 actor 串行保证与开关写入无竞态
+        guard isPlayPlanMasterSwitchOn(defaults: defaults) else {
+            os.Logger.sessionRecord.info("播放计划总开关关闭，跳过生成")
+            return nil
+        }
+        let groups = buildPlayPlanGroups(
+            metadata: metadata,
+            statsMap: statsMap,
+            targetCount: targetCount,
+            calendar: calendar,
+            randomDouble: randomDouble
+        )
+        // 生成结果校验组数等于 max(最少组数, 未播日期数)
+        let datedCount = groups.filter { $0.dayStart != nil }.count
+        guard groups.count == max(Constants.PlayPlanQueue.minGroupCount, datedCount) else {
+            os.Logger.sessionRecord.error("播放计划快照生成校验失败: 组数=\(groups.count), 日期组数=\(datedCount)")
+            return nil
+        }
+        return commitPlayPlanSnapshot(
+            groups: groups,
+            completedDay: nil,
+            generatedAt: now,
+            defaults: defaults,
+            encodePayload: encodePayload
+        )
+    }
+
+    /// 重选指定已播位置并集中提交
+    /// 由主 actor 调用：重读快照并核对修订、位置、原 ID 与成员类型，全部匹配才采样提交
+    /// 固定排除原 ID 及快照所有未播来源 ID；优先排除其它已播位置 ID 与同系列记录（未分类不参与限制），
+    /// 偏好池空才逐层回退，不产生无候选
+    /// - Parameters:
+    ///   - groupIndex: 目标组序号（自 0 起）
+    ///   - memberIndex: 目标组内索引
+    ///   - expectedRevision: 重选入口捕获的快照修订
+    ///   - expectedMemberId: 重选入口捕获的原 ID
+    ///   - metadata: 全库元数据
+    ///   - statsMap: 播放统计（缺 ID 代表无播放事件）
+    ///   - defaults: 偏好存储实例，默认 standard
+    ///   - randomDouble: [0,1) 随机源
+    ///   - encodePayload: 编码闭包，供测试注入失败路径
+    /// - Returns: 重选结果；过期时不写入，页面应读取最新快照
+    ///   注意：载荷损坏（无法解码/结构非法）与修订竞态统一折叠为 .stale，
+    ///   调用方无法从返回值区分两者，均按“重新读取最新快照”处理
+    @MainActor
+    static func rerollPlayPlanSnapshotMember(
+        groupIndex: Int,
+        memberIndex: Int,
+        expectedRevision: String,
+        expectedMemberId: String,
+        metadata: [SessionRecordMetadata],
+        statsMap: [String: PlayStatInfo],
+        defaults: UserDefaults = .standard,
+        randomDouble: () -> Double = { Double.random(in: 0..<1) },
+        encodePayload: (PlayPlanSnapshot) throws -> Data = { try PlayPlanSnapshotCodec.encoder.encode($0) }
+    ) -> PlayPlanRerollResult {
+        guard case .valid(let snapshot) = loadPlayPlanSnapshot(defaults: defaults),
+              snapshot.revision == expectedRevision,
+              snapshot.groups.indices.contains(groupIndex),
+              snapshot.groups[groupIndex].members.indices.contains(memberIndex),
+              snapshot.groups[groupIndex].members[memberIndex].kind == .played,
+              snapshot.groups[groupIndex].members[memberIndex].id == expectedMemberId else {
+            return .stale
+        }
+
+        // 固定排除原 ID 与全部未播来源 ID；优先排除其它已播位置 ID
+        let candidates = eligibleSupplementCandidates(in: metadata, statsMap: statsMap)
+        let unplayedIds = Set(
+            snapshot.groups.flatMap { $0.members }
+                .filter { $0.kind == .unplayed }
+                .map(\.id)
+        )
+        var otherPlayedIds = Set<String>()
+        for (groupOffset, group) in snapshot.groups.enumerated() {
+            for (memberOffset, member) in group.members.enumerated()
+            where member.kind == .played && !(groupOffset == groupIndex && memberOffset == memberIndex) {
+                otherPlayedIds.insert(member.id)
+            }
+        }
+        let basePool = candidates.filter { $0.id != expectedMemberId && !unplayedIds.contains($0.id) }
+        let metadataMap = playPlanMetadataMap(from: metadata)
+        // 其它已播位置的系列集合（不含目标位，替换目标位的系列本身不占用）
+        var otherPlayedSeries = Set<String>()
+        for (groupOffset, group) in snapshot.groups.enumerated() {
+            for (memberOffset, member) in group.members.enumerated()
+            where member.kind == .played && !(groupOffset == groupIndex && memberOffset == memberIndex) {
+                if let series = playPlanSeriesKey(member.id, metadataMap: metadataMap) {
+                    otherPlayedSeries.insert(series)
+                }
+            }
+        }
+        // 系列偏好：与其它已播位置不同系列的候选；无系列（未分类）不参与限制
+        let seriesUnused = { (pool: [PlanSupplementCandidate]) -> [PlanSupplementCandidate] in
+            pool.filter {
+                playPlanSeriesKey($0.id, metadataMap: metadataMap).map { !otherPlayedSeries.contains($0) } ?? true
+            }
+        }
+        let preferredPool = basePool.filter { !otherPlayedIds.contains($0.id) }
+        // 偏好层级：不同 ID 且系列不同 > 不同 ID > 系列不同 > 全量；
+        // 后层均为回退路径，不产生空位（与生成侧层级一致）
+        let seriesNewPreferred = seriesUnused(preferredPool)
+        let pool: [PlanSupplementCandidate]
+        if !seriesNewPreferred.isEmpty {
+            pool = seriesNewPreferred
+        } else if !preferredPool.isEmpty {
+            pool = preferredPool
+        } else {
+            let seriesNewBase = seriesUnused(basePool)
+            pool = seriesNewBase.isEmpty ? basePool : seriesNewBase
+        }
+        guard !pool.isEmpty else {
+            return .noReplacement
+        }
+
+        // 目标组移除旧位置后的时长约束：优先不超上限的候选，无符合者才回退
+        let baseDuration = snapshot.groups[groupIndex].members.enumerated()
+            .filter { $0.offset != memberIndex }
+            .reduce(TimeInterval(0)) { $0 + effectiveAudioDuration($1.element.id, metadataMap: metadataMap) }
+        let fitting = pool.filter {
+            baseDuration + effectiveAudioDuration($0.id, metadataMap: metadataMap)
+                <= Constants.PlayPlanQueue.groupDurationLimitSeconds
+        }
+        let picked = weightedPick(from: fitting.isEmpty ? pool : fitting, randomDouble: randomDouble)
+
+        var groups = snapshot.groups
+        groups[groupIndex].members[memberIndex] = PlayPlanSnapshotMember(id: picked.id, kind: .played)
+        guard let committed = commitPlayPlanSnapshot(
+            groups: groups,
+            completedDay: snapshot.completedDay,
+            generatedAt: snapshot.generatedAt,
+            defaults: defaults,
+            encodePayload: encodePayload
+        ) else {
+            return .saveFailed
+        }
+        return .committed(committed)
+    }
+
+    /// 完成升序检查与提交
+    /// 第 1 组含未播成员且全部未播来源 ID 已有正数播放统计时判定完成：
+    /// 合并当日完成标记、删除第 1 组、剩余组前移（不重抽不补组）；其余情况保持原值
+    /// 纯已播组（含空组）不触发自动完成；删除最后一组时允许写入零组快照
+    /// - Parameters:
+    ///   - expectedRevision: 触发时捕获的快照修订
+    ///   - statsMap: 第 1 组未播来源 ID 的最新播放统计
+    ///   - calendar: 触发时的本地日历
+    ///   - now: 触发时刻
+    ///   - defaults: 偏好存储实例，默认 standard
+    ///   - encodePayload: 编码闭包，供测试注入失败路径
+    /// - Returns: 完成升序结果
+    @MainActor
+    static func completePlayPlanFirstGroupIfDone(
+        expectedRevision: String,
+        statsMap: [String: PlayStatInfo],
+        calendar: Calendar,
+        now: Date = Date(),
+        defaults: UserDefaults = .standard,
+        encodePayload: (PlayPlanSnapshot) throws -> Data = { try PlayPlanSnapshotCodec.encoder.encode($0) }
+    ) -> PlayPlanCompletionResult {
+        guard case .valid(let snapshot) = loadPlayPlanSnapshot(defaults: defaults),
+              snapshot.revision == expectedRevision else {
+            return .stale
+        }
+        // 完成判定仅适用于含未播成员的组
+        let unplayedIds = snapshot.groups.first?.members.filter { $0.kind == .unplayed }.map(\.id) ?? []
+        guard !unplayedIds.isEmpty else {
+            return .notCompleted
+        }
+        let allPlayed = unplayedIds.allSatisfy { (statsMap[$0]?.playCount ?? 0) > 0 }
+        guard allPlayed else {
+            return .notCompleted
+        }
+        let today = playPlanDayString(for: now, calendar: calendar)
+        guard snapshot.completedDay != today else {
+            return .alreadyCompleted
+        }
+        guard let committed = commitPlayPlanSnapshot(
+            groups: Array(snapshot.groups.dropFirst()),
+            completedDay: today,
+            generatedAt: snapshot.generatedAt,
+            defaults: defaults,
+            allowZeroGroups: true,
+            encodePayload: encodePayload
+        ) else {
+            return .saveFailed
+        }
+        return .committed(committed)
+    }
+
+    /// 全库元数据按 ID 建映射（重复 ID 保留首次出现），供时长汇总与成员可用性解析使用
+    static func playPlanMetadataMap(from metadata: [SessionRecordMetadata]) -> [String: SessionRecordMetadata] {
+        var map: [String: SessionRecordMetadata] = [:]
+        for item in metadata where map[item.id] == nil {
+            map[item.id] = item
+        }
+        return map
+    }
+
+    /// 共享成员解析：存在、制作完成、非内置默认、非未命名 = 当前可用
+    /// 按位置逐成员解析（重复 ID 的各位置独立判定）
+    /// - Parameters:
+    ///   - id: 成员来源 ID
+    ///   - metadataMap: 全库元数据映射
+    /// - Returns: 当前可用性；已删除指元数据不存在，失效指存在但不满足资格
+    static func playPlanMemberAvailability(
+        id: String,
+        metadataMap: [String: SessionRecordMetadata]
+    ) -> PlayPlanMemberAvailability {
+        guard let metadata = metadataMap[id] else {
+            return .deleted
+        }
+        let isAvailable = !metadata.isDefault
+            && !isUnnamedRecord(metadata)
+            && hasCompletedMakeStatus(metadata)
+        return isAvailable ? .available : .invalidated
+    }
+
+    /// 本地日字符串格式化器（静态缓存，避免每次调用重新创建；日历随调用方设置）
+    private static let playPlanDayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return formatter
+    }()
+
+    /// 本地日字符串（yyyy-MM-dd），当日完成标记使用
+    static func playPlanDayString(for date: Date, calendar: Calendar) -> String {
+        playPlanDayFormatter.calendar = calendar
+        return playPlanDayFormatter.string(from: date)
+    }
+}
+
+// MARK: - 播放计划补入候选
+
+/// 播放计划补入候选（资格过滤后的最小信息，不含偏好状态）
+struct PlanSupplementCandidate: Equatable {
+    /// 记录 ID
+    let id: String
+    /// 记录名称
+    let name: String
+    /// 播放次数（正数）
+    let playCount: Int
+    /// 采样权重：播放次数越少权重越大；先转 Double 再加 1，避免 Int 溢出
+    var weight: Double {
+        1 / (Double(playCount) + 1)
+    }
+}
+
+// MARK: - 播放计划快照模型
+
+/// 播放计划快照格式版本
+enum PlayPlanSnapshotFormat {
+    /// 当前格式版本
+    static let current = 1
+}
+
+/// 播放计划快照统一编解码器：日期策略固定为秒级时间戳（ISO-8601/默认策略变更时
+/// 不会静默改写落盘格式，避免历史载荷整体退化为 decodeFailed）
+private enum PlayPlanSnapshotCodec {
+    /// 日期编码策略固定为自 1970 起的秒数
+    static let encoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        return encoder
+    }()
+    /// 日期解码策略固定为自 1970 起的秒数，与编码策略配对
+    static let decoder: JSONDecoder = {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        return decoder
+    }()
+}
+
+/// 播放计划成员入组类型（入组时的来源）
+enum PlayPlanMemberKind: String, Codable, Equatable {
+    /// 入组时无正数播放次数
+    case unplayed
+    /// 入组时有正数播放次数
+    case played
+}
+
+/// 播放计划快照成员：仅存非空来源 ID 与入组类型，位置由组序号与组内索引标识
+struct PlayPlanSnapshotMember: Codable, Equatable {
+    /// 来源记录 ID（候选不足时不同位置可重复）
+    let id: String
+    /// 入组类型
+    let kind: PlayPlanMemberKind
+}
+
+/// 播放计划快照分组：可空日期与有序成员，组序号由数组位置派生
+struct PlayPlanSnapshotGroup: Codable, Equatable {
+    /// 日期组的本地日（生成时 startOfDay 固定，不随后续时区或改名变化）；纯已播组为 nil
+    let dayStart: Date?
+    /// 有序成员（重选按位置替换成员）
+    var members: [PlayPlanSnapshotMember]
+}
+
+/// 播放计划分组快照，以 JSON Data 存储于 UserDefaults 单键
+struct PlayPlanSnapshot: Codable, Equatable {
+    /// 格式版本
+    let version: Int
+    /// 每次成功提交更新的修订标识（UUID）
+    let revision: String
+    /// 生成时间（重选与完成升序沿用原值）
+    let generatedAt: Date
+    /// 当日完成标记（本地日字符串 yyyy-MM-dd；成功生成时清除为 nil）
+    let completedDay: String?
+    /// 有序分组
+    let groups: [PlayPlanSnapshotGroup]
+}
+
+/// 播放计划快照无效原因
+enum PlayPlanSnapshotInvalidReason: Equatable {
+    /// 载荷不是 Data
+    case notData
+    /// 格式版本未知
+    case unknownVersion
+    /// 解码失败
+    case decodeFailed
+    /// 零组（读取时视为无效，消费方按无快照展示）
+    case zeroGroups
+    /// 成员 ID 为空
+    case emptyMemberId
+    /// 日期组与纯已播组排布异常（顺序、日期重复或日期组无成员）
+    case invalidGroupStructure
+}
+
+/// 播放计划快照读取结果：区分缺键、有效与无效
+enum PlayPlanSnapshotReadResult: Equatable {
+    case missing
+    case valid(PlayPlanSnapshot)
+    case invalid(PlayPlanSnapshotInvalidReason)
+}
+
+/// 重选结果：区分已提交、无替换、过期与保存失败
+enum PlayPlanRerollResult: Equatable {
+    case committed(PlayPlanSnapshot)
+    case noReplacement
+    case stale
+    case saveFailed
+}
+
+/// 完成升序结果：区分已提交、未完成、同日已标记、过期与保存失败
+enum PlayPlanCompletionResult: Equatable {
+    case committed(PlayPlanSnapshot)
+    case notCompleted
+    case alreadyCompleted
+    case stale
+    case saveFailed
+}
+
+/// 成员当前可用性：区分可用、已删除与失效
+enum PlayPlanMemberAvailability: Equatable {
+    case available
+    case deleted
+    case invalidated
+}
+
+/// 快照版本探测载荷（区分未知版本与解码失败）
+private struct PlayPlanSnapshotVersionProbe: Codable {
+    let version: Int
 }
 
 // MARK: - 导出数据结构

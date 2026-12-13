@@ -347,14 +347,18 @@ extension Constants {
         static let endPictRoundRobinZ = "end_pict_round_robin_z"
         // 播放倍速
         static let playbackSpeed = "playback_speed"
-        // 播放计划：今日已处理的绘本日期（从名称前缀解析的 Date，timeIntervalSince1970 存储）
-        static let playPlanTodayProcessedTodoDate = "play_plan_today_processed_todo_date"
-        // 播放计划：上述记录是针对哪一个自然天（startOfDay，timeIntervalSince1970 存储）
-        static let playPlanTodayProcessedForDate = "play_plan_today_processed_for_date"
         // 播放计划：是否开启播放计划功能
         static let playPlanEnabled = "play_plan_enabled"
         // 播放计划：默认关闭，用户显式开启后再生效
         static let playPlanEnabledDefault = false
+        // 播放计划：队列播完后自动退出 APP（默认关闭）
+        static let playPlanAutoExitEnabled = "play_plan_auto_exit_enabled"
+        // 播放计划：自动退出默认关闭，用户显式开启后再生效
+        static let playPlanAutoExitEnabledDefault = false
+        // 播放计划：补入目标本数 N（缺省 2，允许 1～10）
+        static let playPlanQueueTargetCount = "play_plan_queue_target_count"
+        // 播放计划：分组快照（JSON Data：格式版本、修订、生成时间、当日完成标记与有序分组）
+        static let playPlanSnapshot = "play_plan_snapshot"
     }
     
     // MARK: - 通知名
@@ -372,6 +376,10 @@ extension Constants {
         static let sessionImageDidUpdate = NSNotification.Name("SessionImageDidUpdate")
         /// 播放历史已更新（记录了一次播放）
         static let playHistoryDidUpdate = NSNotification.Name("PlayHistoryDidUpdate")
+        /// 播放计划快照已提交（生成/重选/完成升序），userInfo["revision"]: String
+        static let playPlanSnapshotDidCommit = NSNotification.Name("PlayPlanSnapshotDidCommit")
+        /// 播放计划快照已清除（关闭总开关时），无 userInfo
+        static let playPlanSnapshotDidClear = NSNotification.Name("PlayPlanSnapshotDidClear")
         /// 要点图片播放队列已重置，userInfo["direction"]: String
         static let endPictQueueDidReset = NSNotification.Name("EndPictQueueDidReset")
     }
@@ -379,6 +387,26 @@ extension Constants {
     // MARK: - 外部链接
     struct Links {
         static let privacyPolicy = "https://phototts.niean.name/privacy-policy.html"
+    }
+
+    // MARK: - 播放计划自动退出
+    struct PlayPlanAutoExit {
+        /// 队列播完后的倒计时时长（秒）
+        static let countdownSeconds = 3
+    }
+
+    // MARK: - 播放计划队列补入
+    struct PlayPlanQueue {
+        /// 补入目标本数缺省值
+        static let targetCountDefault = 2
+        /// 补入目标本数允许范围
+        static let targetCountRange = 1...10
+        /// 快照最少分组数（含未播日期数超过该值时按日期数扩展）
+        static let minGroupCount = 7
+        /// 单组总时长上限（秒）：候选加入后组总时长不超限时优先入组
+        static let groupDurationLimitSeconds: TimeInterval = 1800
+        /// 开机一致性检查延迟（秒）：错开启动期初始化与预加载
+        static let launchConsistencyCheckDelaySeconds: TimeInterval = 3
     }
 
     // MARK: - TTS限制

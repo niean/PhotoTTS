@@ -1,4 +1,4 @@
-<!-- SUMMARY: 数据边界：SessionRecord结构、磁盘存储格式、config_local.json、导入导出格式 -->
+<!-- SUMMARY: 数据边界：SessionRecord结构、磁盘存储格式、config_local.json、导入导出格式、播放计划快照载荷与UserDefaults键 -->
 # 数据与类型边界
 
 ## 会话记录
@@ -110,7 +110,25 @@ TransferControlMessage：可靠 data 控制消息，当前用于 storageInsuffic
 
 ## UserDefaults
 
-SettingsManager 通过 UserDefaults 存非敏感配置，键名 Constants.UserDefaultsKeys：identityName（默认设备名，最长 20 字符）、voiceSettings/supportedLanguages/currentLanguage、ttsAppId/ttsCluster/ttsUid、isFirstLaunch/appLaunchCount/lastLaunchDate、maxCacheSize/autoCleanupEnabled。
+SettingsManager 通过 UserDefaults 存非敏感配置，键名 Constants.UserDefaultsKeys：identityName（默认设备名，最长 20 字符）、voiceSettings/supportedLanguages/currentLanguage、ttsAppId/ttsCluster/ttsUid、isFirstLaunch/appLaunchCount/lastLaunchDate、maxCacheSize/autoCleanupEnabled。播放计划键：play_plan_enabled（计划总开关）、play_plan_queue_target_count（补入目标本数 N，缺省 2，合法 1~10，严格类型读取）、play_plan_auto_exit_enabled（播完自动退出开关，严格布尔读取，非桥接布尔按关闭处理）、play_plan_snapshot（播放计划分组快照，单值 JSON Data，固定 .secondsSince1970 日期编解码，不参与导入导出；关闭总开关时经 clearPlayPlanSnapshot 清除并发布 playPlanSnapshotDidClear，重新开启需重新生成）。旧版本用户残留的已废弃偏好载荷不读取、不清理。
+
+### play_plan_snapshot 载荷结构
+
+PlayPlanSnapshot（Codable，UserDefaults 单键 JSON Data）：
+
+```
+formatVersion: Int          -- 当前为 1
+revision: String            -- UUID 修订标识，每次成功提交重新生成，用于过期写入防护
+generatedAt: Date           -- 快照生成时间
+completedDay: String?       -- 当日完成标记（本地 yyyy-MM-dd），nil=未完成
+groups: [Group]             -- 按播放顺序排列的分组
+  dayStart: Date?           -- 未播组的本地日期锚点（按 namePrefixDate），已播填充组可为 nil
+  members: [Member]
+    id: String              -- 会话 ID
+    kind: unplayed | played -- 成员种类
+```
+
+生成时组数 = max(7, 未播日期数)（Constants.PlayPlanQueue.minGroupCount=7）；完成后前移可低于 7（合法）；零组快照读为无效（计划页提示重新生成）。
 
 ## 边界约定
 

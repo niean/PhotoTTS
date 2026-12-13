@@ -974,6 +974,24 @@ class SettingsManager {
         }
         return keychainSet(apiKey, forKey: key)
     }
+
+    // MARK: - 播放计划自动退出
+
+    /// 严格读取"播放计划自动退出"开关（设置页与播放器播完时共用同一读取规则）
+    /// 缺键或非布尔值按关闭处理：UserDefaults 桥接后，Swift Bool 落盘为 objCType == "c" 的 NSNumber（__NSCFBoolean），
+    /// 整数等其他数值类型的 objCType 为 "q"/"i"/"d" 等，据此区分真正的布尔值与普通 NSNumber
+    /// - Parameter defaults: 读取的 UserDefaults 实例，默认 standard
+    /// - Returns: 开关状态；不满足严格布尔条件时返回 false
+    static func playPlanAutoExitEnabled(defaults: UserDefaults = .standard) -> Bool {
+        guard let object = defaults.object(forKey: Constants.UserDefaultsKeys.playPlanAutoExitEnabled) else {
+            return Constants.UserDefaultsKeys.playPlanAutoExitEnabledDefault
+        }
+        guard let number = object as? NSNumber,
+              String(cString: number.objCType) == "c" else {
+            return false
+        }
+        return number.boolValue
+    }
 }
 
 // MARK: - LLM Provider配置模型

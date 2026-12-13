@@ -431,6 +431,61 @@ final class PhotoTTSAppTests: XCTestCase {
         XCTAssertEqual(loadedRecord?.audioSegments.compactMap(\.audioData), [segmentOneData, segmentTwoData])
     }
 
+    /// 测试：播放计划成员级展示数据按需加载，仅命中指定 ID 且统计按历史文件聚合
+    func testLoadPlayPlanMemberDisplayDataLoadsOnlyRequestedMembers() throws {
+        let playedId = "plan-display-played-\(UUID().uuidString)"
+        let unplayedId = "plan-display-unplayed-\(UUID().uuidString)"
+        let missingId = "plan-display-missing-\(UUID().uuidString)"
+        createdSessionIDs += [playedId, unplayedId]
+
+        try makePlanDisplayFixture(
+            sessionId: playedId,
+            name: "26.06.01 计划展示-已播",
+            playCount: 2
+        )
+        try makePlanDisplayFixture(
+            sessionId: unplayedId,
+            name: "26.06.02 计划展示-未播",
+            playCount: 0
+        )
+
+        let result = SessionRecordManager.shared.loadPlayPlanMemberDisplayData(
+            memberIds: [playedId, unplayedId, missingId, playedId]
+        )
+        // 仅命中请求 ID（重复 ID 去重），缺失 ID 不在映射中
+        XCTAssertEqual(Set(result.metadataMap.keys), Set([playedId, unplayedId]))
+        XCTAssertNil(result.metadataMap[missingId])
+        // 统计按 history.json 聚合：已播 2 次，未播（无历史）不在统计中
+        XCTAssertEqual(result.statsMap[playedId]?.playCount, 2)
+        XCTAssertNil(result.statsMap[unplayedId])
+        XCTAssertNil(result.statsMap[missingId])
+    }
+
+    /// 构造成员级展示数据夹具：metadata.json 必写，playCount > 0 时补 history.json
+    private func makePlanDisplayFixture(sessionId: String, name: String, playCount: Int) throws {
+        let sessionDir = SessionRecordManager.shared.sessionsDirectory.appendingPathComponent(sessionId, isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+
+        let date = Date(timeIntervalSince1970: 1_800_000)
+        let metadata = SessionRecordMetadata(
+            id: sessionId, name: name, createdAt: date, updatedAt: date,
+            totalImageCount: 1, validImageCount: 1, textLength: 100,
+            audioDuration: 300, avatarImageIndex: 0, storageSize: 1000,
+            makeStatus: .completed
+        )
+        let metadataData = try JSONEncoder().encode(metadata)
+        try metadataData.write(to: sessionDir.appendingPathComponent("metadata.json"))
+
+        guard playCount > 0 else { return }
+        let history = SessionHistory(
+            makeEvents: [],
+            playEvents: (0..<playCount).map { SessionHistoryEvent(timestamp: date.addingTimeInterval(TimeInterval($0)), identity: "测试") }
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(history).write(to: sessionDir.appendingPathComponent("history.json"))
+    }
+
     func testImportOneSessionPreservesSegmentedAudioSequenceNumbers() throws {
         let segmentOneData = Data([0x0A, 0x0B])
         let segmentTwoData = Data([0x0C, 0x0D, 0x0E])
@@ -2045,73 +2100,6 @@ final class PhotoTTSAppTests: XCTestCase {
         ])
     }
 
-    func testHomePlayPlanSort_listModePromotesEarliestTodoDate() {
-        let items = [
-            makeMetadata(id: "b", name: "26.03.18 小熊-A"),
-            makeMetadata(id: "a", name: "26.03.17 白雪-A"),
-            makeMetadata(id: "c", name: "26.03.18 白雪-B")
-        ]
-
-        let (sortedItems, todoIds) = HomePagePlayPlanHelper.applySort(
-            to: items,
-            statsMap: [:],
-            sortMode: .list,
-            playPlanEnabled: true,
-            isTodayProcessed: false,
-            now: makeDate("2026-03-20")
-        )
-
-        XCTAssertEqual(sortedItems.map(\.id), ["a"])
-        XCTAssertEqual(todoIds, Set(["a"]))
-    }
-
-    func testHomePlayPlanSort_seriesModeHidesItemsAfterPlanDate() {
-        let items = [
-            makeMetadata(id: "b", name: "26.03.18 小熊-A"),
-            makeMetadata(id: "a", name: "26.03.17 白雪-A"),
-            makeMetadata(id: "c", name: "26.03.18 白雪-B")
-        ]
-
-        let (sortedItems, todoIds) = HomePagePlayPlanHelper.applySort(
-            to: items,
-            statsMap: [:],
-            sortMode: .series,
-            playPlanEnabled: true,
-            isTodayProcessed: false,
-            now: makeDate("2026-03-20")
-        )
-
-        XCTAssertEqual(sortedItems.map(\.id), ["a"])
-        XCTAssertEqual(todoIds, Set(["a"]))
-    }
-
-    func testHomePlayPlanSort_todayProcessedHidesItemsAfterProcessedPlanDate() {
-        let items = [
-            makeMetadata(id: "future", name: "26.03.19 小熊-A"),
-            makeMetadata(id: "plan", name: "26.03.18 白雪-A"),
-            makeMetadata(id: "past", name: "26.03.17 小兔-A")
-        ]
-
-        let (sortedItems, todoIds) = HomePagePlayPlanHelper.applySort(
-            to: items,
-            statsMap: [:],
-            sortMode: .list,
-            playPlanEnabled: true,
-            isTodayProcessed: true,
-            todayProcessedTodoDate: makeDate("2026-03-18"),
-            now: makeDate("2026-03-20")
-        )
-
-        XCTAssertEqual(sortedItems.map(\.id), ["plan", "past"])
-        XCTAssertTrue(todoIds.isEmpty)
-    }
-
-    func testHomePlayPlanQueue_onlyListModeUsesPlanQueue() {
-        XCTAssertTrue(HomePagePlayPlanHelper.shouldUsePlanQueue(sortMode: .list, playPlanEnabled: true, isTodoRecord: true))
-        XCTAssertFalse(HomePagePlayPlanHelper.shouldUsePlanQueue(sortMode: .series, playPlanEnabled: true, isTodoRecord: true))
-        XCTAssertFalse(HomePagePlayPlanHelper.shouldUsePlanQueue(sortMode: .list, playPlanEnabled: true, isTodoRecord: false))
-    }
-
     func testHomeVisiblePlayStatsDetectsNewPlayEvent() {
         let visibleItems = [
             makeMetadata(id: "played", name: "26.03.18 小熊-A"),
@@ -2421,7 +2409,6 @@ final class PhotoTTSAppTests: XCTestCase {
         let outWindowOld = makeRecentMadeMetadata(id: "out-window-old", name: "26.09.01 旧存档", createdAt: now.addingTimeInterval(-13 * 3600))
 
         let directory = try makeRecentMadeFixture([inWindow, outWindowOld])
-        let fileManager = FileManager.default
 
         // 读取后改名并回写（覆盖同一 metadata.json）
         let original = SessionRecordManager.readSessionMetadataList(from: directory) { nil }

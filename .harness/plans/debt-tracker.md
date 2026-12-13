@@ -25,6 +25,12 @@
 | DEBT020 | 管理列表-avatar.jpg 缺失时直接读取原图生成头像，偏离列表仅读 metadata/头像规则；应改为后台修复头像或展示占位 | low | plan-261018-move-make-entry | 2026-10-18 | open |
 | DEBT021 | 日志规范-MakeView 保存/制作失败及 PhotoTTSApp 音频配置的既有错误日志缺少稳定错误码，部分仅记录 localizedDescription；应补 domain/code 与内部原因 | low | plan-261018-move-make-entry | 2026-10-18 | open |
 | DEBT022 | 命名语义-SessionReadStatusFilter 枚举名与 selectedReadStatus binding 名保留「阅读状态」语义，实际已含时间类筛选 recentMade；本次按改动面控制不重命名，后续可考虑改为通用筛选命名 | low | plan-261018-recent-make-filter | 2026-10-18 | open |
+| DEBT023 | 日志口径-getAllSessionMetadata 目录读取失败回退内置默认会话时，「加载了 X 条」日志现包含回退的 1 条默认会话且恒输出（重构前仅在成功枚举时输出且不含回退）；功能无影响，如需恢复原口径可移回原日志位置 | low | plan-261213-plan-rule-page | 2026-12-13 | open |
+| DEBT024 | 性能-HomePageView reviewPlanSnapshot 内 latestMetadata.first(where:) 为 O(待办x全库) 线性查找、loadPlayStats 逐 ID 读盘；当前量级可接受，记录量大时可改字典索引与按需统计 | low | plan-261213-plan-rule-page | 2026-12-13 | resolved（reviewPlanSnapshot 及旧补入路径已在 plan-261213-plan-groups 中整体退役） |
+| DEBT025 | 性能-播放计划页与我的摘要订阅快照提交/元数据/历史等 5+ 通知源，各自触发全库 metadata.json 直读盘重扫（绕过缓存），无合并防抖；当前库量级可接受，记录量增大时可加通知合并或缓存 | low | plan-261213-plan-groups | 2026-12-13 | resolved（2026-12-13 我的页摘要与计划页展示改为成员级按需同步加载 loadPlayPlanMemberDisplayData，通知触发的全库重扫已消除；生成/重选/首页派生的全库扫描保留在后台线程） |
+| DEBT026 | 一致性-play_plan_enabled 读取口径不统一：PlayHistoryManager 用严格 NSNumber 布尔校验（非布尔按 false），HomePageView/MeTabView/PlayPlanView 用宽松 as? Bool；写入方均为 Swift Bool 暂无实际分叉，可统一为共享严格读取 | low | plan-261213-plan-groups | 2026-12-13 | open |
+| DEBT027 | 编码约定-PlayPlanView.swift约397/399行存在完全重复的注释行"成员标记：不可用优先展示..."，属既存问题，可顺手删除 | low | plan-261214-plan-generated-time | 2026-12-15 | open |
+| DEBT028 | 命名语义-SessionRecordManager.buildPlayPlanGroups 三参数重载（确定性未播分组）与五参数重载（完整生成含采样填充）同名但语义差异大，使用方增多时可考虑独立命名以降低误用风险；当前仅自动重生成与测试使用 | low | plan-261215-plan-launch-consistency | 2026-12-15 | open |
 
 ---
 

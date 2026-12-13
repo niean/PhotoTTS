@@ -5,22 +5,10 @@ import os.log
 private struct PlayFromHomeItem: Identifiable, Hashable {
     let id: String
     let queueRecordIds: [String]
+    let isPlanQueue: Bool
 }
 
 enum HomePagePlayPlanHelper {
-    static func shouldUsePlanQueue(
-        sortMode: HomeSessionSortMode,
-        playPlanEnabled: Bool,
-        isTodoRecord: Bool
-    ) -> Bool {
-        sortMode == .list && playPlanEnabled && isTodoRecord
-    }
-
-    /// 从待办集合中剔除已产生播放统计的记录（播放事件写入后的实时状态同步）
-    static func removingPlayedIds(from todoIds: Set<String>, statsMap: [String: PlayStatInfo]) -> Set<String> {
-        todoIds.filter { statsMap[$0] == nil }
-    }
-
     static func hasVisiblePlayStatsChange(
         visibleItems: [SessionRecordMetadata],
         currentStatsMap: [String: PlayStatInfo],
@@ -33,80 +21,222 @@ enum HomePagePlayPlanHelper {
         }
     }
 
-    static func activePlanDate(
-        in items: [SessionRecordMetadata],
-        statsMap: [String: PlayStatInfo],
-        isTodayProcessed: Bool,
-        todayProcessedTodoDate: Date? = nil,
-        now: Date = Date()
-    ) -> Date? {
-        let calendar = Calendar.current
+    // MARK: - 播放计划快照派生（T2）
 
-        if isTodayProcessed, let todayProcessedTodoDate {
-            return calendar.startOfDay(for: todayProcessedTodoDate)
-        }
-
-        guard let thirtyDaysAgo = calendar.date(byAdding: .day, value: -30, to: now) else {
-            return nil
-        }
-        let thirtyDaysAgoStart = calendar.startOfDay(for: thirtyDaysAgo)
-
-        return items
-            .filter { metadata in
-                guard statsMap[metadata.id] == nil else { return false }
-                let itemDate = calendar.startOfDay(for: metadata.namePrefixDate)
-                return itemDate >= thirtyDaysAgoStart
-            }
-            .map { calendar.startOfDay(for: $0.namePrefixDate) }
-            .min()
+    /// 首次加载修订种子化规则：计划开启且快照有效时返回快照修订，否则 nil
+    /// loadBatch 捕获块在主线程调用并把结果同步到视图状态，使发布门禁的"捕获态 == 当前态"在首批即可成立
+    static func seededPlanRevision(playPlanEnabled: Bool, snapshot: PlayPlanSnapshot?) -> String? {
+        guard playPlanEnabled, let snapshot else { return nil }
+        return snapshot.revision
     }
 
-    static func applySort(
-        to items: [SessionRecordMetadata],
-        statsMap: [String: PlayStatInfo],
+    /// 首页计划派生结果：置前、隐藏与当日可播状态
+    struct HomePlanDerivation: Equatable {
+        /// 计划置前是否生效（列表模式 + 开关开启 + 有效快照 + 当日未完成）
+        let isPlanActive: Bool
+        /// 置前的第 1 组可用成员 ID（快照组内顺序，按 ID 去重）
+        let pinnedIds: [String]
+        /// 需要完全隐藏的来源 ID（后续组未播成员；当日完成后含全部组未播成员）
+        let hiddenIds: Set<String>
+
+        /// 无计划影响的基础展示
+        static let empty = HomePlanDerivation(isPlanActive: false, pinnedIds: [], hiddenIds: [])
+    }
+
+    /// 从快照派生首页可见性：搜索与筛选先于置前应用，置前只影响顺序
+    /// 完成当日（completedDay == 本地日）不置前，且当前快照所有组（含刚升位的第 1 组）的未播来源 ID 继续隐藏
+    /// - Parameters:
+    ///   - sortMode: 首页排序模式；系列模式不参与计划
+    ///   - playPlanEnabled: 播放计划开关
+    ///   - snapshot: 持久化快照（nil 或无效载荷按无快照处理，沿用基础展示）
+    ///   - memberAvailability: 成员 ID 到当前可用性的映射（重复 ID 共享同一判定）
+    ///   - todayDayString: 当日本地日字符串（yyyy-MM-dd）
+    static func deriveHomePlanVisibility(
         sortMode: HomeSessionSortMode,
         playPlanEnabled: Bool,
-        isTodayProcessed: Bool,
-        todayProcessedTodoDate: Date? = nil,
-        now: Date = Date()
-    ) -> ([SessionRecordMetadata], Set<String>) {
-        guard playPlanEnabled else {
-            return (items, [])
+        snapshot: PlayPlanSnapshot?,
+        memberAvailability: [String: PlayPlanMemberAvailability],
+        todayDayString: String
+    ) -> HomePlanDerivation {
+        guard playPlanEnabled, sortMode == .list, let snapshot else {
+            return .empty
         }
-
-        let calendar = Calendar.current
-        guard let planDate = activePlanDate(
-            in: items,
-            statsMap: statsMap,
-            isTodayProcessed: isTodayProcessed,
-            todayProcessedTodoDate: todayProcessedTodoDate,
-            now: now
-        ) else {
-            return (items, [])
+        let isCompletedToday = snapshot.completedDay == todayDayString
+        var pinnedIds: [String] = []
+        if !isCompletedToday {
+            // 第 1 组可用成员按快照存储顺序置前（含已播补入位），重复 ID 只保留首个位置
+            for member in snapshot.groups.first?.members ?? []
+            where memberAvailability[member.id] == .available && !pinnedIds.contains(member.id) {
+                pinnedIds.append(member.id)
+            }
         }
-
-        let visibleItems = items.filter { metadata in
-            let itemDate = calendar.startOfDay(for: metadata.namePrefixDate)
-            return itemDate <= planDate
+        // 隐藏口径：完成当日隐藏全部组未播来源；否则仅隐藏第 2 组及以后的未播来源；
+        // 已置前 ID 不参与隐藏（重复 ID 只显示一张卡，位于置前位置）
+        let pinnedSet = Set(pinnedIds)
+        var hiddenIds = Set<String>()
+        let groupsToHide = isCompletedToday ? snapshot.groups : Array(snapshot.groups.dropFirst())
+        for group in groupsToHide {
+            for member in group.members where member.kind == .unplayed && !pinnedSet.contains(member.id) {
+                hiddenIds.insert(member.id)
+            }
         }
+        return HomePlanDerivation(
+            isPlanActive: !isCompletedToday,
+            pinnedIds: pinnedIds,
+            hiddenIds: hiddenIds
+        )
+    }
 
-        guard !isTodayProcessed else {
-            return (visibleItems, [])
+    /// 无有效快照时的默认未读日期分组派生：模拟计划展示口径
+    /// 未读（无正数播放统计）按 namePrefixDate 本地日从老到新分组，
+    /// 最老日期组置前（组内维持输入顺序，即 .list 排序口径），其余日期组的未读完全隐藏；
+    /// 已播与其它记录维持基础展示
+    /// - Parameters:
+    ///   - filteredItems: 筛选排序后的首页记录（已完成、非未命名）
+    ///   - playStats: 上述记录的播放统计（缺 ID 代表无播放事件）
+    /// - Returns: 派生结果；无未读记录时返回基础展示
+    static func deriveDefaultPlanVisibility(
+        filteredItems: [SessionRecordMetadata],
+        playStats: [String: PlayStatInfo]
+    ) -> HomePlanDerivation {
+        var unreadByDay: [Date: [SessionRecordMetadata]] = [:]
+        for item in filteredItems where (playStats[item.id]?.playCount ?? 0) == 0 {
+            let dayStart = Calendar.current.startOfDay(for: item.namePrefixDate)
+            unreadByDay[dayStart, default: []].append(item)
         }
-
-        let todoItems = visibleItems.filter { item in
-            guard statsMap[item.id] == nil else { return false }
-            let itemDate = calendar.startOfDay(for: item.namePrefixDate)
-            return itemDate == planDate
+        guard !unreadByDay.isEmpty else {
+            return .empty
         }
-
-        let todoIdSet = Set(todoItems.map(\.id))
-        guard sortMode == .list else {
-            return (visibleItems, todoIdSet)
+        let sortedDays = unreadByDay.keys.sorted()
+        // 第 1 组 = 最老未读日期的未读记录，置前顺序与计划页组内顺序一致
+        let pinnedIds = (unreadByDay[sortedDays[0]] ?? []).map(\.id)
+        let pinnedSet = Set(pinnedIds)
+        // 第 2 组及以后的未读完全隐藏（与有快照时的隐藏口径一致）
+        var hiddenIds = Set<String>()
+        for day in sortedDays.dropFirst() {
+            for item in unreadByDay[day] ?? [] where !pinnedSet.contains(item.id) {
+                hiddenIds.insert(item.id)
+            }
         }
+        return HomePlanDerivation(isPlanActive: true, pinnedIds: pinnedIds, hiddenIds: hiddenIds)
+    }
 
-        let otherItems = visibleItems.filter { !todoIdSet.contains($0.id) }
-        return (todoItems + otherItems, todoIdSet)
+    /// 应用派生结果：先移除隐藏来源，再把置前 ID 提到筛选结果最前，其余记录维持基础相对顺序
+    /// 置前 ID 未通过当前筛选（不在输入列表中）时自然隐藏，不产生卡片
+    static func applyingPlanOrdering(
+        to filteredItems: [SessionRecordMetadata],
+        derivation: HomePlanDerivation
+    ) -> [SessionRecordMetadata] {
+        var remaining = filteredItems.filter { !derivation.hiddenIds.contains($0.id) }
+        guard derivation.isPlanActive, !derivation.pinnedIds.isEmpty else {
+            return remaining
+        }
+        var pinnedItems: [SessionRecordMetadata] = []
+        var pinnedConsumed = Set<String>()
+        for id in derivation.pinnedIds where !pinnedConsumed.contains(id) {
+            guard let index = remaining.firstIndex(where: { $0.id == id }) else { continue }
+            pinnedItems.append(remaining.remove(at: index))
+            pinnedConsumed.insert(id)
+        }
+        return pinnedItems + remaining
+    }
+
+    /// 快照成员可用性映射：按位置逐成员解析（重复 ID 共享同一可用性判定）
+    static func playPlanAvailability(
+        for snapshot: PlayPlanSnapshot?,
+        metadataMap: [String: SessionRecordMetadata]
+    ) -> [String: PlayPlanMemberAvailability] {
+        guard let snapshot else { return [:] }
+        var availability: [String: PlayPlanMemberAvailability] = [:]
+        for member in snapshot.groups.flatMap({ $0.members }) where availability[member.id] == nil {
+            availability[member.id] = SessionRecordManager.playPlanMemberAvailability(id: member.id, metadataMap: metadataMap)
+        }
+        return availability
+    }
+
+    /// 首页后台批次发布前核对：请求代际、筛选、开关、快照修订与本地日全部未变才允许发布
+    /// 过期回调既不覆盖结果，也不清除新请求的加载状态
+    static func isBatchResultCurrent(
+        generation: Int,
+        currentGeneration: Int,
+        keyword: String,
+        currentKeyword: String,
+        seriesFilter: String?,
+        currentSeriesFilter: String?,
+        readStatusFilter: SessionReadStatusFilter?,
+        currentReadStatusFilter: SessionReadStatusFilter?,
+        playPlanEnabled: Bool,
+        currentPlayPlanEnabled: Bool,
+        snapshotRevision: String?,
+        currentSnapshotRevision: String?,
+        capturedDayString: String,
+        currentDayString: String
+    ) -> Bool {
+        generation == currentGeneration
+            && keyword == currentKeyword
+            && seriesFilter == currentSeriesFilter
+            && readStatusFilter == currentReadStatusFilter
+            && playPlanEnabled == currentPlayPlanEnabled
+            && snapshotRevision == currentSnapshotRevision
+            && capturedDayString == currentDayString
+    }
+
+    /// 从快照第 1 组构建点击队列：从所点 ID 首次出现位置取组内后缀，
+    /// 按位置跳过当前不可用成员并保留重复；首项不是所点 ID（含所点记录已失效）时由调用方回退普通单本
+    static func buildHomePlanQueue(
+        clickedId: String,
+        snapshot: PlayPlanSnapshot,
+        memberAvailability: [String: PlayPlanMemberAvailability]
+    ) -> [String] {
+        guard let members = snapshot.groups.first?.members,
+              let startIndex = members.firstIndex(where: { $0.id == clickedId }) else {
+            return []
+        }
+        return members[startIndex...].compactMap { member in
+            memberAvailability[member.id] == .available ? member.id : nil
+        }
+    }
+}
+
+/// 首页播放计划准备请求令牌（UUID 生成，不用对象地址，避免地址复用陷阱）
+struct PlanPlaybackRequestToken: Equatable {
+    let rawValue: UUID
+}
+
+/// 首页播放计划准备请求协调器
+/// 任意时刻最多一个未消费请求持有播放互斥；取消返回该请求是否仍持有未消费令牌，调用方据此释放互斥
+struct PlanPlaybackRequestCoordinator {
+    private var activeToken: PlanPlaybackRequestToken? = nil
+
+    /// 当前未消费请求的令牌；无请求时为 nil
+    var currentToken: PlanPlaybackRequestToken? { activeToken }
+
+    /// 开始新的准备请求（调用方先取得播放互斥），返回新令牌
+    mutating func beginRequest() -> PlanPlaybackRequestToken {
+        let token = PlanPlaybackRequestToken(rawValue: UUID())
+        activeToken = token
+        return token
+    }
+
+    /// 令牌是否为当前未消费请求；迟到回调据此决定是否发布结果
+    func isCurrent(_ token: PlanPlaybackRequestToken) -> Bool {
+        activeToken == token
+    }
+
+    /// 发布播放器前消费令牌，互斥自此交给播放器 onDismiss 释放；仅当前未消费令牌可消费
+    @discardableResult
+    mutating func consume(_ token: PlanPlaybackRequestToken) -> Bool {
+        guard isCurrent(token) else { return false }
+        activeToken = nil
+        return true
+    }
+
+    /// 取消指定请求；返回该请求是否仍持有未消费令牌（true 时调用方需释放互斥）
+    @discardableResult
+    mutating func cancel(_ token: PlanPlaybackRequestToken) -> Bool {
+        guard isCurrent(token) else { return false }
+        activeToken = nil
+        return true
     }
 }
 
@@ -126,62 +256,19 @@ struct HomePageView: View {
     @State private var selectedSeries: String? = nil  // nil 表示不限
     @State private var selectedReadStatus: SessionReadStatusFilter? = nil  // nil 表示不限
     @State private var seriesOptions: [String] = []   // 所有系列选项
-    @State private var todoRecordIds: Set<String> = []
+    /// 播放计划派生结果：置前、隐藏与当日可播状态（随批次发布整体更新）
+    @State private var planDerivation = HomePagePlayPlanHelper.HomePlanDerivation.empty
+    /// 当前已应用派生的快照修订；后台批次发布前据此核对快照修订
+    @State private var planRevision: String? = nil
+    /// 批次请求代际：旧回调不覆盖新请求的结果与加载状态
+    @State private var loadGeneration = 0
+    /// 播放计划准备请求协调器：跟踪未呈现请求的令牌与互斥归属
+    @State private var planRequestCoordinator = PlanPlaybackRequestCoordinator()
 
-    // MARK: - 播放计划每日限制
-
-    /// 检查今天是否已经处理过某个待办日期
-    private var isTodayProcessed: Bool {
-        let today = Calendar.current.startOfDay(for: Date())
-        let storedForDate = UserDefaults.standard.double(forKey: Constants.UserDefaultsKeys.playPlanTodayProcessedForDate)
-        guard storedForDate > 0 else { return false }
-        let storedForDateValue = Date(timeIntervalSince1970: storedForDate)
-        return Calendar.current.isDate(storedForDateValue, inSameDayAs: today)
-    }
-
-    /// 获取今日已处理的待办日期（如果有）
-    private var todayProcessedTodoDate: Date? {
-        guard isTodayProcessed else { return nil }
-        let storedDate = UserDefaults.standard.double(forKey: Constants.UserDefaultsKeys.playPlanTodayProcessedTodoDate)
-        guard storedDate > 0 else { return nil }
-        return Date(timeIntervalSince1970: storedDate)
-    }
-
-    /// 标记某个日期为今日已处理
-    private func markTodoDateAsProcessed(_ date: Date) {
-        let today = Calendar.current.startOfDay(for: Date())
-        UserDefaults.standard.set(date.timeIntervalSince1970, forKey: Constants.UserDefaultsKeys.playPlanTodayProcessedTodoDate)
-        UserDefaults.standard.set(today.timeIntervalSince1970, forKey: Constants.UserDefaultsKeys.playPlanTodayProcessedForDate)
-    }
-
-    /// 检查当前待办日期的所有记录是否都已播放，如果是则标记为今日已处理
-    private func checkAndMarkTodoDateIfNeeded() {
-        // 获取当前的待办日期（从 todoRecordIds 中取第一个记录的日期）
-        guard let firstTodoId = todoRecordIds.first,
-              let metadata = pagedMetadataList.first(where: { $0.id == firstTodoId }) else {
-            return
-        }
-
-        let todoDate = Calendar.current.startOfDay(for: metadata.namePrefixDate)
-
-        // 获取所有该日期的记录
-        let allMetadata = SessionRecordManager.shared.getAllSessionMetadata(
-            excludeUnnamed: true,
-            caller: "HomePageView.检查待办完成"
-        )
-        let todoDateRecords = allMetadata.filter {
-            Calendar.current.isDate($0.namePrefixDate, inSameDayAs: todoDate)
-        }
-
-        // 检查是否所有记录都已播放
-        let statsMap = SessionRecordManager.shared.loadPlayStats(sessionIds: todoDateRecords.map(\.id))
-        let allPlayed = todoDateRecords.allSatisfy { statsMap[$0.id] != nil }
-
-        if allPlayed {
-            markTodoDateAsProcessed(todoDate)
-            // 重新加载页面以更新待办状态
-            refreshFirstBatch()
-        }
+    /// 严格读取播放计划开关（缺键用默认值）
+    private func readPlayPlanEnabled() -> Bool {
+        UserDefaults.standard.object(forKey: Constants.UserDefaultsKeys.playPlanEnabled) as? Bool
+            ?? Constants.UserDefaultsKeys.playPlanEnabledDefault
     }
 
     private func scaled(_ value: CGFloat) -> CGFloat {
@@ -259,7 +346,7 @@ struct HomePageView: View {
                                                 metadata: metadata,
                                                 makeProgress: makeProgress(for: metadata),
                                                 playStats: playStatsMap[metadata.id],
-                                                isTodo: todoRecordIds.contains(metadata.id),
+                                                isTodo: planDerivation.pinnedIds.contains(metadata.id),
                                                 onTap: { loadAndPlay(metadata.id) }
                                             )
                                             .onAppear {
@@ -295,7 +382,7 @@ struct HomePageView: View {
             PlayView(recordId: item.id, queueRecordIds: item.queueRecordIds, onDismiss: {
                 sessionToPlayFromHome = nil
                 appState.isPlayViewActive = false
-            })
+            }, isPlanQueue: item.isPlanQueue)
         }
         .navigationBarHidden(true)
         .onAppear {
@@ -303,6 +390,9 @@ struct HomePageView: View {
                 refreshFirstBatch()
                 loadSeriesOptions()
             }
+        }
+        .onDisappear {
+            handleHomeDisappear()
         }
         .onReceive(NotificationCenter.default.publisher(for: Constants.NotificationNames.sessionsDidImport)) { _ in
             refreshFirstBatch()
@@ -327,12 +417,18 @@ struct HomePageView: View {
         .onReceive(NotificationCenter.default.publisher(for: Constants.NotificationNames.playHistoryDidUpdate)) { _ in
             handlePlayHistoryUpdate()
         }
-        .onReceive(NotificationCenter.default.publisher(for: Constants.NotificationNames.sessionMetadataDidUpdate)) { notification in
-            if let sessionId = notification.userInfo?["sessionId"] as? String {
-                handleSessionMetadataUpdate(sessionId: sessionId)
-            } else {
-                handleSessionMetadataUpdate(sessionId: nil)
-            }
+        .onReceive(NotificationCenter.default.publisher(for: Constants.NotificationNames.sessionMetadataDidUpdate)) { _ in
+            handleSessionMetadataUpdate()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Constants.NotificationNames.playPlanSnapshotDidCommit)) { notification in
+            handlePlanSnapshotCommit(notification)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Constants.NotificationNames.playPlanSnapshotDidClear)) { _ in
+            handlePlanSnapshotClear()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+            // 本地日变化（午夜/时区）：只重新派生，不写快照
+            refreshFirstBatch()
         }
     }
 
@@ -367,30 +463,108 @@ struct HomePageView: View {
         }
         appState.isPlayViewActive = true
 
-        // 检查播放计划开关
-        let playPlanEnabled = UserDefaults.standard.object(forKey: Constants.UserDefaultsKeys.playPlanEnabled) as? Bool
-            ?? Constants.UserDefaultsKeys.playPlanEnabledDefault
-
-        let allMetadata = SessionRecordManager.shared.getAllSessionMetadata(
-            sortMode: .list,
-            excludeUnnamed: true,
-            caller: "HomePageView.连播队列"
-        )
-        let queue: [String]
-
-        if HomePagePlayPlanHelper.shouldUsePlanQueue(
-            sortMode: .list,
-            playPlanEnabled: playPlanEnabled,
-            isTodoRecord: todoRecordIds.contains(id)
-        ) {
-            // 仅列表模式下，播放计划内记录才构建计划连播队列
-            queue = SessionRecordManager.buildPlanQueue(from: id, in: allMetadata, todoRecordIds: todoRecordIds)
-        } else {
-            // 非列表模式或非计划内记录：仅单条播放
-            queue = [id]
+        // 点击门禁：列表模式 + 开关开启 + 当日未完成 + 所点 ID 在位次第 1 组（派生置前集合）
+        guard planDerivation.isPlanActive,
+              readPlayPlanEnabled(),
+              planDerivation.pinnedIds.contains(id) else {
+            // 非计划内点击（含后续组已播成员与非成员）：普通单条播放，同步发布，不扫描全库
+            sessionToPlayFromHome = PlayFromHomeItem(id: id, queueRecordIds: [id], isPlanQueue: false)
+            return
         }
 
-        sessionToPlayFromHome = PlayFromHomeItem(id: id, queueRecordIds: queue)
+        beginPlanPlayback(for: id)
+    }
+
+    /// 发起播放计划队列准备请求：捕获所点 ID 与快照修订，后台只读成员当前元数据（不读全库统计），主线程复核后发布
+    private func beginPlanPlayback(for id: String) {
+        // 首屏刷新期间列表尚未与筛选上下文对应，回退普通单条；修订缺失（派生未就绪）同样回退
+        guard !isLoading,
+              pagedMetadataList.contains(where: { $0.id == id }),
+              let capturedRevision = planRevision else {
+            sessionToPlayFromHome = PlayFromHomeItem(id: id, queueRecordIds: [id], isPlanQueue: false)
+            return
+        }
+
+        let token = planRequestCoordinator.beginRequest()
+        let capturedDayString = SessionRecordManager.playPlanDayString(for: Date(), calendar: .current)
+
+        // 后台阶段：仅读取成员与所点记录的当前元数据
+        DispatchQueue.global(qos: .userInitiated).async {
+            let metadata = SessionRecordManager.shared.loadPlayPlanMetadata(caller: "HomePageView.播放计划准备")
+            let metadataMap = SessionRecordManager.playPlanMetadataMap(from: metadata)
+            Task { @MainActor in
+                self.finishPlanPlayback(
+                    token: token,
+                    clickedId: id,
+                    capturedRevision: capturedRevision,
+                    capturedDayString: capturedDayString,
+                    metadataMap: metadataMap
+                )
+            }
+        }
+    }
+
+    /// 主线程复核并发布计划队列；令牌失效的迟到回调不发布、不释放互斥
+    /// 复核：请求仍持有互斥、首页 Tab/呈现状态、开关、模式（固定 .list）、快照修订与当日配额
+    @MainActor
+    private func finishPlanPlayback(
+        token: PlanPlaybackRequestToken,
+        clickedId: String,
+        capturedRevision: String,
+        capturedDayString: String,
+        metadataMap: [String: SessionRecordMetadata]
+    ) {
+        // 迟到回调：请求已被取消或被新请求取代，不发布结果，也不释放新请求持有的互斥
+        guard planRequestCoordinator.isCurrent(token) else { return }
+
+        // 首页仍可呈现：当前在首页 Tab、无全屏页接管、互斥仍由本请求持有
+        guard appState.selectedTab == 0,
+              appState.fullScreenKind == nil,
+              appState.isPlayViewActive else {
+            // 离开页面或呈现被接管：丢弃结果不打开播放器，释放本请求持有的互斥
+            if planRequestCoordinator.cancel(token) {
+                appState.isPlayViewActive = false
+            }
+            return
+        }
+
+        // 上下文失效但可呈现时走与普通点击相同的单本路径；所点记录失效沿用 PlayView 既有加载失败提示与退出释放路径
+        var queue: [String] = [clickedId]
+        var isPlanQueue = false
+        // 复核开关、快照修订与当日配额；准备期间跨日或快照当日已完成时回退普通单本
+        let currentDayString = SessionRecordManager.playPlanDayString(for: Date(), calendar: .current)
+        if readPlayPlanEnabled(),
+           case .valid(let snapshot) = SessionRecordManager.loadPlayPlanSnapshot(),
+           snapshot.revision == capturedRevision,
+           capturedDayString == currentDayString,
+           snapshot.completedDay != currentDayString {
+            // 从所点 ID 首次出现处取第 1 组后缀；首项仍是所点 ID 才发计划队列（包括单项）
+            let memberAvailability = HomePagePlayPlanHelper.playPlanAvailability(
+                for: snapshot,
+                metadataMap: metadataMap
+            )
+            let built = HomePagePlayPlanHelper.buildHomePlanQueue(
+                clickedId: clickedId,
+                snapshot: snapshot,
+                memberAvailability: memberAvailability
+            )
+            if let first = built.first, first == clickedId {
+                queue = built
+                isPlanQueue = true
+            }
+        }
+
+        // 发布前消费令牌，互斥自此交给现有 PlayView onDismiss 释放路径；队列发布后固定，不因快照升序改变
+        _ = planRequestCoordinator.consume(token)
+        sessionToPlayFromHome = PlayFromHomeItem(id: clickedId, queueRecordIds: queue, isPlanQueue: isPlanQueue)
+    }
+
+    /// 离开首页：取消尚未呈现的计划准备请求，仅释放仍由本页持有的互斥
+    private func handleHomeDisappear() {
+        guard let token = planRequestCoordinator.currentToken,
+              planRequestCoordinator.cancel(token) else { return }
+        os.Logger.audioPlayer.info("首页离开: 取消未呈现的播放计划准备请求并释放播放互斥")
+        appState.isPlayViewActive = false
     }
 
     private func loadSeriesOptions() {
@@ -410,8 +584,7 @@ struct HomePageView: View {
     }
 
     private func applyStartupPreloadIfAvailable() -> Bool {
-        let playPlanEnabled = UserDefaults.standard.object(forKey: Constants.UserDefaultsKeys.playPlanEnabled) as? Bool
-            ?? Constants.UserDefaultsKeys.playPlanEnabledDefault
+        let playPlanEnabled = readPlayPlanEnabled()
         guard !playPlanEnabled else {
             _ = appState.consumeHomePageStartupPreloadSnapshot()
             return false
@@ -425,13 +598,14 @@ struct HomePageView: View {
             return false
         }
 
-        let (sortedItems, todoIds) = applyPlayPlanSort(to: snapshot.items, statsMap: snapshot.playStatsMap)
-        pagedMetadataList = sortedItems
-        todoRecordIds = todoIds
+        // 启动预载仅在播放计划关闭时使用，基础展示与后续批次可见性口径一致
+        pagedMetadataList = snapshot.items
         totalCount = snapshot.totalCount
         playStatsMap = snapshot.playStatsMap
         seriesOptions = snapshot.seriesOptions
         loadedPageCount = snapshot.items.isEmpty ? 0 : 1
+        planDerivation = .empty
+        planRevision = nil
         isLoading = false
         isLoadingMore = false
         return true
@@ -439,6 +613,19 @@ struct HomePageView: View {
 
     private func refreshFirstBatch() {
         loadBatch(page: 1, append: false)
+    }
+
+    /// 快照提交通知：记录最新修订并重新派生顺序、分页与统计（变化不局限于可见页）
+    private func handlePlanSnapshotCommit(_ notification: Notification) {
+        guard let revision = notification.userInfo?["revision"] as? String else { return }
+        planRevision = revision
+        refreshFirstBatch()
+    }
+
+    /// 快照清除通知（总开关关闭）：清空修订代际并按基础展示重新派生
+    private func handlePlanSnapshotClear() {
+        planRevision = nil
+        refreshFirstBatch()
     }
 
     private func handlePlayHistoryUpdate() {
@@ -453,17 +640,22 @@ struct HomePageView: View {
                     currentStatsMap: self.playStatsMap,
                     latestStatsMap: latestStatsMap
                 ) else { return }
-                self.playStatsMap.merge(latestStatsMap) { _, new in new }
-                self.checkAndMarkTodoDateIfNeeded()
-                // 已播记录实时移出待办集合，与全量刷新语义一致（部分播完时不等整日完成）
-                self.todoRecordIds = HomePagePlayPlanHelper.removingPlayedIds(from: self.todoRecordIds, statsMap: self.playStatsMap)
+                // 实时统计只刷新展示；顺序与可见性由快照派生，完成升序经快照提交通知触发
+                for item in visibleItems {
+                    if let stat = latestStatsMap[item.id] {
+                        self.playStatsMap[item.id] = stat
+                    } else {
+                        // 统计重置（历史导入/清空）时清除已消失的计数
+                        self.playStatsMap.removeValue(forKey: item.id)
+                    }
+                }
             }
         }
     }
 
-    private func handleSessionMetadataUpdate(sessionId: String?) {
+    private func handleSessionMetadataUpdate() {
         loadSeriesOptions()
-        guard sessionId == nil || pagedMetadataList.contains(where: { $0.id == sessionId }) else { return }
+        // 元数据变化影响成员可用性与可见性，不局限于可见页
         refreshFirstBatch()
     }
 
@@ -485,103 +677,118 @@ struct HomePageView: View {
             isLoadingMore = false
         }
 
+        let generation = loadGeneration + 1
+        loadGeneration = generation
+
         let pageSize = Constants.Pagination.pageSize
         let keyword = searchText
         let series = selectedSeries
         let readStatus = selectedReadStatus
         let requestedSortMode: HomeSessionSortMode = .list
-        let isPlanEnabled = UserDefaults.standard.object(forKey: Constants.UserDefaultsKeys.playPlanEnabled) as? Bool
-            ?? Constants.UserDefaultsKeys.playPlanEnabledDefault
-        let hasTodayProcessed = isTodayProcessed
-        let processedTodoDate = todayProcessedTodoDate
+        let isPlanEnabled = readPlayPlanEnabled()
+        // 主线程捕获快照与本地日：后台期间任一变化都使本批结果过期；无效载荷按无快照处理
+        var planSnapshot: PlayPlanSnapshot? = nil
+        if isPlanEnabled,
+           case .valid(let validSnapshot) = SessionRecordManager.loadPlayPlanSnapshot() {
+            planSnapshot = validSnapshot
+        }
+        let capturedRevision = planSnapshot?.revision
+        let capturedDayString = SessionRecordManager.playPlanDayString(for: Date(), calendar: .current)
+        // 捕获时同步视图修订状态：否则首次加载时门禁比较"捕获修订 vs nil"永远失败，isLoading 无法清除（首页卡加载中）
+        // 快照中途变更仍受保护：提交通知会更新 planRevision 并触发新一代加载，旧回调被代际核对拒绝
+        planRevision = HomePagePlayPlanHelper.seededPlanRevision(playPlanEnabled: isPlanEnabled, snapshot: planSnapshot)
+
         DispatchQueue.global(qos: .userInitiated).async {
-            let result: (items: [SessionRecordMetadata], totalCount: Int)
-            let batchTodoIds: Set<String>
-            if isPlanEnabled {
-                let allItems = SessionRecordManager.shared.getFilteredSessionMetadata(
-                    searchKeyword: keyword,
-                    seriesFilter: series,
-                    readStatusFilter: readStatus,
-                    completedOnly: true,
-                    excludeUnnamed: true,
-                    sortMode: requestedSortMode,
-                    caller: "首页卡片"
-                )
-                let allStatsMap = SessionRecordManager.shared.loadPlayStats(sessionIds: allItems.map(\.id))
-                let (visibleItems, allTodoIds) = HomePagePlayPlanHelper.applySort(
-                    to: allItems,
-                    statsMap: allStatsMap,
+            // 派生输入：全库元数据可用性；筛选结果在分页前应用派生（置前与隐藏），首批、追加页共享口径
+            // 无有效快照时派生走默认未读日期分组，不需要成员可用性，跳过全库元数据扫描
+            let planMetadata = (isPlanEnabled && planSnapshot != nil)
+                ? SessionRecordManager.shared.loadPlayPlanMetadata(caller: "首页计划派生")
+                : []
+            let filteredItems = SessionRecordManager.shared.getFilteredSessionMetadata(
+                searchKeyword: keyword,
+                seriesFilter: series,
+                readStatusFilter: readStatus,
+                completedOnly: true,
+                excludeUnnamed: true,
+                sortMode: requestedSortMode,
+                caller: "首页卡片"
+            )
+            let metadataMap = SessionRecordManager.playPlanMetadataMap(from: planMetadata)
+            let memberAvailability = HomePagePlayPlanHelper.playPlanAvailability(
+                for: planSnapshot,
+                metadataMap: metadataMap
+            )
+            let derivation: HomePagePlayPlanHelper.HomePlanDerivation
+            if planSnapshot != nil {
+                derivation = HomePagePlayPlanHelper.deriveHomePlanVisibility(
                     sortMode: requestedSortMode,
                     playPlanEnabled: isPlanEnabled,
-                    isTodayProcessed: hasTodayProcessed,
-                    todayProcessedTodoDate: processedTodoDate
+                    snapshot: planSnapshot,
+                    memberAvailability: memberAvailability,
+                    todayDayString: capturedDayString
                 )
-                batchTodoIds = allTodoIds
-                let startIndex = max(0, (max(1, page) - 1) * pageSize)
-                if startIndex < visibleItems.count {
-                    let endIndex = min(startIndex + pageSize, visibleItems.count)
-                    result = (Array(visibleItems[startIndex..<endIndex]), visibleItems.count)
-                } else {
-                    result = ([], visibleItems.count)
-                }
+            } else if isPlanEnabled {
+                // 开关开启但未生成计划（或载荷无效）：按默认未读日期分组模拟计划展示
+                // （第 1 组 = 最老未读日期置前，其余组未读隐藏）
+                let defaultStats = SessionRecordManager.shared.loadPlayStats(sessionIds: filteredItems.map(\.id))
+                derivation = HomePagePlayPlanHelper.deriveDefaultPlanVisibility(
+                    filteredItems: filteredItems,
+                    playStats: defaultStats
+                )
             } else {
-                result = SessionRecordManager.shared.getSessionMetadataPage(
-                    page: page,
-                    pageSize: pageSize,
-                    searchKeyword: keyword,
-                    seriesFilter: series,
-                    readStatusFilter: readStatus,
-                    completedOnly: true,
-                    excludeUnnamed: true,
-                    sortMode: requestedSortMode,
-                    caller: "首页卡片"
-                )
-                batchTodoIds = []
+                // 开关关闭：一律基础展示；空统计传入默认分组派生会把全部记录判为未读并隐藏（已播只剩置前位的教训）
+                derivation = .empty
             }
+            let visibleItems = HomePagePlayPlanHelper.applyingPlanOrdering(to: filteredItems, derivation: derivation)
+            let startIndex = max(0, (max(1, page) - 1) * pageSize)
+            let pageItems = startIndex < visibleItems.count
+                ? Array(visibleItems[startIndex..<min(startIndex + pageSize, visibleItems.count)])
+                : []
             let statsMap = SessionRecordManager.shared.loadPlayStats(
-                sessionIds: result.items.map(\.id)
+                sessionIds: pageItems.map(\.id)
             )
+
             DispatchQueue.main.async {
-                defer {
-                    if append {
-                        self.isLoadingMore = false
-                    } else {
-                        self.isLoading = false
-                    }
-                }
-
-                guard self.searchText == keyword,
-                      self.selectedSeries == series,
-                      self.selectedReadStatus == readStatus else {
-                    return
-                }
-
-                // 播放计划开启时已基于全量列表完成过滤与排序，避免按当前页重复计算计划日期。
-                let sortedItems: [SessionRecordMetadata]
-                let todoIds: Set<String>
-                if isPlanEnabled {
-                    sortedItems = result.items
-                    todoIds = batchTodoIds
-                } else {
-                    (sortedItems, todoIds) = self.applyPlayPlanSort(to: result.items, statsMap: statsMap)
-                }
+                // 旧回调不覆盖结果，也不清除新请求的加载状态
+                guard HomePagePlayPlanHelper.isBatchResultCurrent(
+                    generation: generation,
+                    currentGeneration: self.loadGeneration,
+                    keyword: keyword,
+                    currentKeyword: self.searchText,
+                    seriesFilter: series,
+                    currentSeriesFilter: self.selectedSeries,
+                    readStatusFilter: readStatus,
+                    currentReadStatusFilter: self.selectedReadStatus,
+                    playPlanEnabled: isPlanEnabled,
+                    currentPlayPlanEnabled: self.readPlayPlanEnabled(),
+                    snapshotRevision: capturedRevision,
+                    currentSnapshotRevision: self.planRevision,
+                    capturedDayString: capturedDayString,
+                    currentDayString: SessionRecordManager.playPlanDayString(for: Date(), calendar: .current)
+                ) else { return }
 
                 if append {
-                    if sortedItems.isEmpty {
+                    self.isLoadingMore = false
+                } else {
+                    self.isLoading = false
+                }
+                self.planDerivation = derivation
+                self.planRevision = capturedRevision
+
+                if append {
+                    guard !pageItems.isEmpty else {
                         self.totalCount = self.pagedMetadataList.count
                         return
                     }
-                    self.pagedMetadataList += sortedItems
-                    self.todoRecordIds.formUnion(todoIds)
-                    self.totalCount = result.totalCount
+                    self.pagedMetadataList += pageItems
+                    self.totalCount = visibleItems.count
                     self.playStatsMap.merge(statsMap) { _, new in new }
                     self.loadedPageCount = page
                 } else {
-                    self.pagedMetadataList = sortedItems
-                    self.todoRecordIds = todoIds
-                    self.totalCount = result.totalCount
+                    self.pagedMetadataList = pageItems
+                    self.totalCount = visibleItems.count
                     self.playStatsMap = statsMap
-                    self.loadedPageCount = sortedItems.isEmpty ? 0 : page
+                    self.loadedPageCount = pageItems.isEmpty ? 0 : page
                 }
             }
         }
@@ -595,24 +802,6 @@ struct HomePageView: View {
         DispatchQueue.main.async {
             proxy.scrollTo("cardTopAnchor", anchor: .top)
         }
-    }
-
-    /// 对记录列表进行"播放计划"排序：最早日期的未播放记录置顶
-    /// - Parameters:
-    ///   - items: 原始记录列表
-    ///   - statsMap: 播放统计字典
-    /// - Returns: (排序后的列表, 置顶记录ID集合)
-    private func applyPlayPlanSort(to items: [SessionRecordMetadata], statsMap: [String: PlayStatInfo]) -> ([SessionRecordMetadata], Set<String>) {
-        let playPlanEnabled = UserDefaults.standard.object(forKey: Constants.UserDefaultsKeys.playPlanEnabled) as? Bool
-            ?? Constants.UserDefaultsKeys.playPlanEnabledDefault
-        return HomePagePlayPlanHelper.applySort(
-            to: items,
-            statsMap: statsMap,
-            sortMode: .list,
-            playPlanEnabled: playPlanEnabled,
-            isTodayProcessed: isTodayProcessed,
-            todayProcessedTodoDate: todayProcessedTodoDate
-        )
     }
 }
 
